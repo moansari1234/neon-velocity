@@ -1,0 +1,14 @@
+.gradle/
+.cxx/
+.cmake_deps/
+build/
+*/build/
+local.properties
+*.apk
+*.aab
+*.iml
+.idea/
+.DS_Store
+out/
+build_test/
+build_test_wsl/

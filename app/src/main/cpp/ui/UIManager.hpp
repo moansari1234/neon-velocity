@@ -1,0 +1,61 @@
+#pragma once
+
+#include "core/GameState.hpp"
+
+#include <array>
+#include <cstdint>
+
+namespace neon {
+
+class InputManager;
+class VehicleController;
+
+/// Screen-space rectangle used for fast zero-alloc UI touch hit-testing.
+struct UiRect {
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    bool active = false;
+
+    bool contains(float x, float y) const noexcept {
+        return active && x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    }
+};
+
+/// Dear ImGui synthwave overlay & screen router (OpenGL ES 3.0 backend).
+class UIManager {
+public:
+    UIManager() noexcept = default;
+    ~UIManager();
+
+    UIManager(const UIManager&) = delete;
+    UIManager& operator=(const UIManager&) = delete;
+
+    bool init(int32_t widthPx, int32_t heightPx, float densityScale);
+    void setViewport(int32_t widthPx, int32_t heightPx, float densityScale) noexcept;
+    void shutdown() noexcept;
+
+    void feedTouchEvent(float x, float y, bool down) noexcept;
+    bool isPointInsideUi(float x, float y) const noexcept;
+
+    void beginFrame(float dtSec) noexcept;
+    void renderPhase1Overlay(const FrameTimingStats& stats,
+                             VehicleController& vehicle,
+                             InputManager& input) noexcept;
+    void endFrame() noexcept;
+
+    bool isInitialized() const noexcept { return initialized_; }
+
+private:
+    void applySynthwaveTheme(float densityScale) noexcept;
+    void recordCurrentWindowRect(std::size_t slot) noexcept;
+
+    bool initialized_ = false;
+    int32_t widthPx_ = 1280;
+    int32_t heightPx_ = 720;
+    float densityScale_ = 2.0f;
+    std::array<UiRect, 4> interactiveRects_{};
+};
+
+}  // namespace neon

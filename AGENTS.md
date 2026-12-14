@@ -1,0 +1,1 @@
+Read @HANDOFF.md before making architectural decisions. Follow the Phase 1–7 order strictly, run Gradle/test verification gates after every phase, and never allocate heap memory inside render or Oboe audio callbacks.

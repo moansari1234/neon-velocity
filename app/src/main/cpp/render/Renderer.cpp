@@ -238,13 +238,16 @@ void Renderer::renderScene(const VehicleController& vehicle,
         vehicle.prevDistanceTraveled() +
         (vehicle.distanceTraveled() - vehicle.prevDistanceTraveled()) * alpha;
 
-    // Gentle synthwave horizon curvature in Phase 1 (driven by TrackGenerator/FFT in Phase 2-4)
+    // Gentle synthwave horizon curvature (driven by live FFT bass pulse when audio plays)
     const float curveX = 0.48f * std::sin(elapsedTimeSec * 0.27f);
     const float curveY = 0.24f * std::sin(elapsedTimeSec * 0.19f + 0.6f) - 0.08f;
     const float waveAmp = 0.32f;
     const float trackPhase = elapsedTimeSec * 1.15f;
-    const float beatPhase = std::sin(elapsedTimeSec * 6.2831853f * 2.0f);  // 120 BPM idle pulse
-    const float bassPulse = 0.30f + 0.55f * std::pow(0.5f + 0.5f * beatPhase, 3.0f);
+    const float beatPhase = std::sin(elapsedTimeSec * 6.2831853f * 2.0f);  // Fallback idle pulse
+    const float idlePulse = 0.30f + 0.55f * std::pow(0.5f + 0.5f * beatPhase, 3.0f);
+    const float bassPulse = hasLiveAudioPulse_
+                                ? std::clamp(0.18f + 0.92f * audioBassPulse_, 0.10f, 1.15f)
+                                : idlePulse;
 
     uboData_.viewProj = viewProj;
     uboData_.trackParams = glm::vec4(0.0f, curveX, curveY, waveAmp);

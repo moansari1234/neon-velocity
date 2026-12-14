@@ -1,14 +1,15 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(neonvelocity LANGUAGES CXX)
+project(neonvelocity LANGUAGES C CXX)
 
 include(FetchContent)
+include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # ---------------------------------------------------------------------------
-# Third-party dependencies via FetchContent (GLM, nlohmann/json, Dear ImGui)
+# Third-party dependencies via FetchContent (GLM, nlohmann/json, KissFFT, ImGui)
 # ---------------------------------------------------------------------------
 set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLM_BUILD_LIBRARY OFF CACHE BOOL "" FORCE)
@@ -28,12 +29,44 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 
-FetchContent_MakeAvailable(glm nlohmann_json)
+set(KISSFFT_DATATYPE "float" CACHE STRING "" FORCE)
+set(KISSFFT_STATIC ON CACHE BOOL "" FORCE)
+set(KISSFFT_TEST OFF CACHE BOOL "" FORCE)
+set(KISSFFT_TOOLS OFF CACHE BOOL "" FORCE)
+set(KISSFFT_PKGCONFIG OFF CACHE BOOL "" FORCE)
+set(KISSFFT_OPENMP OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    kissfft
+    GIT_REPOSITORY https://github.com/mborgerding/kissfft.git
+    GIT_TAG 131.2.0
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(glm nlohmann_json kissfft)
+
+# ---------------------------------------------------------------------------
+# Third-party C decoder implementation (stb_vorbis compiled cleanly as C)
+# ---------------------------------------------------------------------------
+add_library(neonvelocity_vorbis STATIC
+    third_party/stb_vorbis.c
+)
+set_source_files_properties(third_party/stb_vorbis.c PROPERTIES LANGUAGE C)
+if(MSVC)
+    target_compile_options(neonvelocity_vorbis PRIVATE /w)
+else()
+    target_compile_options(neonvelocity_vorbis PRIVATE -w)
+endif()
 
 # ---------------------------------------------------------------------------
 # Platform-independent core C++20 library (shared by Android & Desktop tests)
 # ---------------------------------------------------------------------------
 add_library(neonvelocity_core STATIC
+    audio/AudioDecoder.cpp
+    audio/AudioEngine.cpp
+    audio/BeatMap.cpp
+    audio/FFTProcessor.cpp
+    audio/OfflineBeatAnalyzer.cpp
+    audio/SynthTrackGenerator.cpp
     gameplay/VehicleController.cpp
     render/ProceduralMeshBuilder.cpp
     render/Camera.cpp
@@ -48,7 +81,18 @@ target_link_libraries(neonvelocity_core
     PUBLIC
         glm::glm
         nlohmann_json::nlohmann_json
+        kissfft::kissfft
+        neonvelocity_vorbis
 )
+
+if(ANDROID)
+    find_package(oboe REQUIRED CONFIG)
+    target_link_libraries(neonvelocity_core
+        PUBLIC
+            oboe::oboe
+            log
+    )
+endif()
 
 target_compile_features(neonvelocity_core PUBLIC cxx_std_20)
 if(MSVC)

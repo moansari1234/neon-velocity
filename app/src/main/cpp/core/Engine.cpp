@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
 
 namespace neon {
 
@@ -34,6 +37,9 @@ bool motionEventFilter(const GameActivityMotionEvent* event) {
 }  // namespace
 
 Engine::~Engine() {
+    stopAudioWorker();
+    audioEngine_.shutdown();
+    fftProcessor_.shutdown();
     uiManager_.shutdown();
     renderer_.shutdown();
     bridge_.shutdown();
@@ -52,6 +58,13 @@ void Engine::run(android_app* app) {
                        app->activity->javaGameActivity,
                        app->activity->assetManager,
                        app->activity->internalDataPath);
+
+    fftProcessor_.init(AudioEngine::kSampleRateHz);
+    if (!audioEngine_.init()) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag, "AudioEngine Oboe init failed");
+    }
+    audioEngine_.setLooping(true);
+    startAudioWorker();
 
     vehicle_.reset(1);
     camera_.reset();
@@ -87,6 +100,9 @@ void Engine::run(android_app* app) {
         }
     }
 
+    stopAudioWorker();
+    audioEngine_.shutdown();
+    fftProcessor_.shutdown();
     uiManager_.shutdown();
     renderer_.shutdown();
     bridge_.shutdown();
@@ -129,10 +145,17 @@ void Engine::onAppCmd(android_app* app, int32_t cmd) {
             isResumed_ = true;
             clock_.resetTick();
             accumulatorSec_ = 0.0;
+            audioEngine_.resumeStream();
+            if (!userPaused_.load(std::memory_order_acquire) &&
+                !trackLoading_.load(std::memory_order_acquire)) {
+                audioEngine_.play();
+            }
             break;
 
         case APP_CMD_PAUSE:
             isResumed_ = false;
+            audioEngine_.pause();
+            audioEngine_.suspendStream();
             break;
 
         case APP_CMD_GAINED_FOCUS:
@@ -145,6 +168,7 @@ void Engine::onAppCmd(android_app* app, int32_t cmd) {
             break;
 
         case APP_CMD_DESTROY:
+            audioEngine_.pause();
             running_ = false;
             break;
 
@@ -171,17 +195,208 @@ void Engine::updateWindowMetrics(android_app* app) {
     input_.setViewport(w, h, densityScale);
 }
 
+void Engine::startAudioWorker() {
+    std::lock_guard<std::mutex> lock(workerMutex_);
+    if (audioWorkerThread_.joinable()) {
+        return;
+    }
+    workerStop_ = false;
+    requestedTrackIdx_ = 0;
+    hasPendingTrackRequest_ = true;
+    audioWorkerThread_ = std::thread(&Engine::audioWorkerLoop, this);
+}
+
+void Engine::stopAudioWorker() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(workerMutex_);
+        workerStop_ = true;
+        workerCv_.notify_all();
+    }
+    if (audioWorkerThread_.joinable()) {
+        audioWorkerThread_.join();
+    }
+}
+
+void Engine::requestTrackIndex(int32_t index) noexcept {
+    const int32_t wrapped =
+        ((index % static_cast<int32_t>(SynthTrackGenerator::kTrackCount)) +
+         static_cast<int32_t>(SynthTrackGenerator::kTrackCount)) %
+        static_cast<int32_t>(SynthTrackGenerator::kTrackCount);
+    {
+        std::lock_guard<std::mutex> lock(workerMutex_);
+        requestedTrackIdx_ = wrapped;
+        hasPendingTrackRequest_ = true;
+        trackLoading_.store(true, std::memory_order_release);
+    }
+    workerCv_.notify_one();
+}
+
+void Engine::audioWorkerLoop() {
+    const std::string baseDataDir = bridge_.internalDataPath();
+    const std::string cacheDir = baseDataDir.empty() ? std::string{} : (baseDataDir + "/cache");
+    std::size_t preCacheNextIdx = 1u;
+    bool preCacheComplete = cacheDir.empty();
+
+    while (true) {
+        int32_t targetTrack = -1;
+        {
+            std::unique_lock<std::mutex> lock(workerMutex_);
+            if (!hasPendingTrackRequest_ && preCacheComplete && !workerStop_) {
+                workerCv_.wait(lock, [&]() {
+                    return workerStop_ || hasPendingTrackRequest_;
+                });
+            }
+            if (workerStop_) {
+                break;
+            }
+            if (hasPendingTrackRequest_) {
+                targetTrack = requestedTrackIdx_;
+                hasPendingTrackRequest_ = false;
+            }
+        }
+
+        if (targetTrack >= 0) {
+            const SynthTrackId trackId =
+                SynthTrackGenerator::trackIdFromIndex(static_cast<std::size_t>(targetTrack));
+            const SynthTrackDescriptor desc = synthGen_.getDescriptor(trackId);
+
+            DecodedAudio decoded;
+            bool loadedFromWav = false;
+            if (!cacheDir.empty()) {
+                std::string wavPath;
+                if (synthGen_.ensureCachedWav(trackId, cacheDir, wavPath)) {
+                    loadedFromWav = audioDecoder_.decodeFile(wavPath, decoded);
+                }
+            }
+
+            if (!loadedFromWav) {
+                std::vector<float> pcm;
+                if (synthGen_.synthesizeTrackToPcm(trackId, pcm, AudioEngine::kSampleRateHz)) {
+                    decoded.stereoInterleaved = std::move(pcm);
+                    decoded.sampleRateHz = AudioEngine::kSampleRateHz;
+                    const std::size_t frames = decoded.stereoInterleaved.size() / 2u;
+                    decoded.monoSamples.resize(frames);
+                    for (std::size_t i = 0; i < frames; ++i) {
+                        decoded.monoSamples[i] = 0.5f * (decoded.stereoInterleaved[i * 2u] +
+                                                         decoded.stereoInterleaved[i * 2u + 1u]);
+                    }
+                    decoded.durationSec =
+                        static_cast<double>(frames) / static_cast<double>(AudioEngine::kSampleRateHz);
+                }
+            }
+
+            if (!decoded.stereoInterleaved.empty()) {
+                TrackMetadata meta;
+                meta.idHash = desc.idHash;
+                meta.title = desc.title;
+                meta.artist = "Neon Velocity Synth";
+                meta.bpm = desc.bpm;
+                meta.durationSec = decoded.durationSec;
+                meta.isBuiltIn = true;
+
+                const BeatMap beatMap = beatAnalyzer_.analyzeOrLoadCached(
+                    decoded.monoSamples.data(),
+                    decoded.monoSamples.size(),
+                    meta,
+                    RaceModeId::Standard,
+                    cacheDir);
+
+                const std::size_t frames = decoded.stereoInterleaved.size() / 2u;
+                if (audioEngine_.loadTrackPcm(decoded.stereoInterleaved.data(),
+                                              frames,
+                                              decoded.sampleRateHz)) {
+                    activeTrackIdx_.store(targetTrack, std::memory_order_release);
+                    activeTrackBpm_.store(beatMap.metadata.bpm, std::memory_order_release);
+                    activeBeatCount_.store(beatMap.beats.size(), std::memory_order_release);
+                    activeObstacleCount_.store(beatMap.obstacles.size(), std::memory_order_release);
+                    if (!userPaused_.load(std::memory_order_acquire)) {
+                        audioEngine_.play();
+                    }
+                    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                        "Loaded track '%s': %.1f BPM, %zu beats, %zu obstacles",
+                                        desc.title,
+                                        beatMap.metadata.bpm,
+                                        beatMap.beats.size(),
+                                        beatMap.obstacles.size());
+                }
+            }
+            trackLoading_.store(false, std::memory_order_release);
+            continue;
+        }
+
+        // Background pre-cache remaining built-in synthwave WAV tracks
+        if (!preCacheComplete) {
+            if (preCacheNextIdx < SynthTrackGenerator::kTrackCount) {
+                const SynthTrackId id = SynthTrackGenerator::trackIdFromIndex(preCacheNextIdx);
+                std::string wavPath;
+                synthGen_.ensureCachedWav(id, cacheDir, wavPath);
+                ++preCacheNextIdx;
+            } else {
+                preCacheComplete = true;
+            }
+        }
+    }
+}
+
+void Engine::updateLiveSpectrum(float dtSec) noexcept {
+    std::size_t totalNew = 0u;
+    while (true) {
+        const std::size_t popped =
+            audioEngine_.popLiveMonoSamples(livePopScratch_.data(), livePopScratch_.size());
+        if (popped == 0u) {
+            break;
+        }
+        const std::size_t winSize = liveFftWindow_.size();
+        if (popped >= winSize) {
+            std::memcpy(liveFftWindow_.data(),
+                        livePopScratch_.data() + (popped - winSize),
+                        winSize * sizeof(float));
+        } else {
+            const std::size_t keep = winSize - popped;
+            std::memmove(liveFftWindow_.data(),
+                         liveFftWindow_.data() + popped,
+                         keep * sizeof(float));
+            std::memcpy(liveFftWindow_.data() + keep,
+                        livePopScratch_.data(),
+                        popped * sizeof(float));
+        }
+        totalNew += popped;
+    }
+
+    if (totalNew > 0u) {
+        fftProcessor_.processFrame(liveFftWindow_.data(), liveSpectrum_);
+        const float targetBass =
+            std::clamp(liveSpectrum_.subBass * 0.65f + liveSpectrum_.bass * 0.45f, 0.0f, 1.0f);
+        const float targetEnergy = std::clamp(liveSpectrum_.rmsEnergy * 2.4f, 0.10f, 1.0f);
+        const float rise = 1.0f - std::exp(-dtSec * 24.0f);
+        const float fall = 1.0f - std::exp(-dtSec * 10.0f);
+        liveBassPulse_ += (targetBass - liveBassPulse_) * ((targetBass > liveBassPulse_) ? rise : fall);
+        liveSmoothEnergy_ += (targetEnergy - liveSmoothEnergy_) * fall;
+    } else if (!audioEngine_.isPlaying()) {
+        const float decay = std::exp(-dtSec * 8.0f);
+        liveBassPulse_ *= decay;
+        liveSmoothEnergy_ = 0.20f + (liveSmoothEnergy_ - 0.20f) * decay;
+        for (float& band : liveSpectrum_.bands) {
+            band *= decay;
+        }
+    }
+}
+
 void Engine::tickAndRender(android_app* app) {
     const double frameStartSec = clock_.elapsedSec();
     const double dtSec = clock_.tick();
     accumulatorSec_ = std::min(accumulatorSec_ + dtSec,
                                static_cast<double>(kFixedDt) * kMaxSubstepsPerFrame);
 
+    audioEngine_.maintainStream();
+    updateLiveSpectrum(static_cast<float>(dtSec));
+
     // Poll GameActivity input buffers once per rendered frame
     const InputActions actions = input_.poll(app, &uiManager_);
     if (actions.resetPressed) {
         vehicle_.reset(1);
         camera_.reset();
+        audioEngine_.triggerSfx(SfxType::OverdriveActivate);
     }
     bool laneChanged = false;
     if (actions.directLane >= 0) {
@@ -191,6 +406,7 @@ void Engine::tickAndRender(android_app* app) {
     }
     if (laneChanged) {
         bridge_.triggerHapticFeedback(48);
+        audioEngine_.triggerSfx(SfxType::LaneSwitch);
     }
 
     // Fixed-step 120 Hz physics simulation
@@ -198,7 +414,7 @@ void Engine::tickAndRender(android_app* app) {
     const RaceModeConfig mode = getRaceModeConfig(RaceModeId::Standard);
     int32_t substeps = 0;
     while (accumulatorSec_ >= static_cast<double>(kFixedDt) && substeps < kMaxSubstepsPerFrame) {
-        vehicle_.step(kFixedDt, mode.speedMultiplier, 0.20f, 0.0f);
+        vehicle_.step(kFixedDt, mode.speedMultiplier, liveSmoothEnergy_, 0.0f);
         camera_.step(kFixedDt, vehicle_.positionX(), vehicle_.rollDeg(), 62.0f);
         accumulatorSec_ -= static_cast<double>(kFixedDt);
         ++substeps;
@@ -206,16 +422,58 @@ void Engine::tickAndRender(android_app* app) {
     const float alpha = static_cast<float>(accumulatorSec_ / static_cast<double>(kFixedDt));
     const double simEndSec = clock_.elapsedSec();
 
-    // Render curved glowing road + Vector-84 + ImGui FPS/control overlay
+    // Render curved glowing road + Vector-84 + ImGui FPS/control & Phase 2 audio overlay
     const double renderStartSec = simEndSec;
     const float elapsedTimeSec = static_cast<float>(frameStartSec);
 
+    renderer_.setAudioReactivePulse(liveBassPulse_, audioEngine_.isPlaying());
     renderer_.beginFrame();
     renderer_.renderScene(vehicle_, camera_, alpha, elapsedTimeSec);
 
+    const int32_t currIdx = activeTrackIdx_.load(std::memory_order_acquire);
+    const SynthTrackDescriptor currDesc = synthGen_.getDescriptor(
+        SynthTrackGenerator::trackIdFromIndex(static_cast<std::size_t>(currIdx)));
+
+    AudioOverlayState audioState;
+    audioState.trackTitle = currDesc.title;
+    audioState.musicalKey = currDesc.musicalKey;
+    audioState.detectedBpm = activeTrackBpm_.load(std::memory_order_acquire);
+    audioState.playbackTimeSec = clock_.syncedAudioTime(audioEngine_.getPlaybackTimeSec());
+    audioState.durationSec = audioEngine_.getTrackDurationSec();
+    audioState.beatCount = activeBeatCount_.load(std::memory_order_acquire);
+    audioState.obstacleCount = activeObstacleCount_.load(std::memory_order_acquire);
+    audioState.isPlaying = audioEngine_.isPlaying();
+    audioState.isLoading = trackLoading_.load(std::memory_order_acquire);
+    audioState.spectrum = &liveSpectrum_;
+
+    AudioOverlayActions audioActions{};
     uiManager_.beginFrame(static_cast<float>(dtSec));
     uiManager_.renderPhase1Overlay(timingStats_, vehicle_, input_);
+    uiManager_.renderPhase2AudioOverlay(audioState, audioActions);
     uiManager_.endFrame();
+
+    if (audioActions.trackStepDelta != 0) {
+        requestTrackIndex(currIdx + audioActions.trackStepDelta);
+    }
+    if (audioActions.togglePlayPause) {
+        if (audioEngine_.isPlaying()) {
+            userPaused_.store(true, std::memory_order_release);
+            audioEngine_.pause();
+        } else {
+            userPaused_.store(false, std::memory_order_release);
+            audioEngine_.play();
+        }
+    }
+    if (audioActions.seekRequested) {
+        audioEngine_.seekSec(audioActions.seekTargetSec);
+    }
+    if (audioActions.triggerOrbSfx) {
+        audioEngine_.triggerSfx(SfxType::OrbPerfect);
+    }
+    if (audioActions.triggerCrashSfx) {
+        audioEngine_.triggerSfx(SfxType::Crash);
+        bridge_.triggerHapticFeedback(140);
+    }
 
     renderer_.endFrame();
     const double frameEndSec = clock_.elapsedSec();

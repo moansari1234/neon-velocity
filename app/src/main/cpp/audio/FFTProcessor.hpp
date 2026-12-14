@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace neon {
@@ -24,13 +25,41 @@ struct SpectrumFrame {
     float rmsEnergy = 0.0f;
 };
 
-/// Stub interface for Phase 2 KissFFT processor + 32-band logarithmic equalizer.
+/// 1024-pt Hann-windowed KissFFT real-FFT processor + 32-band logarithmic equalizer.
 class FFTProcessor {
 public:
-    virtual ~FFTProcessor() = default;
+    FFTProcessor() noexcept = default;
+    ~FFTProcessor();
 
-    virtual void init(int32_t sampleRateHz = 44100) = 0;
-    virtual void processFrame(const float* monoWindow1024, SpectrumFrame& outFrame) noexcept = 0;
+    FFTProcessor(const FFTProcessor&) = delete;
+    FFTProcessor& operator=(const FFTProcessor&) = delete;
+
+    void init(int32_t sampleRateHz = 44100);
+    void shutdown() noexcept;
+
+    void processFrame(const float* monoWindow1024, SpectrumFrame& outFrame) noexcept;
+    void processFrameWithMagnitudes(const float* monoWindow1024,
+                                    SpectrumFrame& outFrame,
+                                    float* outMagnitudes513) noexcept;
+
+    const std::array<float, FFTConstants::kNumBins>& magnitudes() const noexcept {
+        return magnitudes_;
+    }
+
+    int32_t sampleRateHz() const noexcept { return sampleRateHz_; }
+    bool isInitialized() const noexcept { return fftCfg_ != nullptr; }
+
+private:
+    void* fftCfg_ = nullptr;  // kiss_fftr_cfg opaque handle
+    int32_t sampleRateHz_ = 44100;
+    float binSpacingHz_ = 44100.0f / static_cast<float>(FFTConstants::kWindowSize);
+    float magNormScale_ = 1.0f;
+
+    std::array<float, FFTConstants::kWindowSize> hannWindow_{};
+    std::array<float, FFTConstants::kWindowSize> windowedInput_{};
+    std::array<float, FFTConstants::kNumBins * 2u> fftCpxScratch_{};  // real/imag pairs
+    std::array<float, FFTConstants::kNumBins> magnitudes_{};
+    std::array<float, FFTConstants::kNumBands + 1u> bandEdgesHz_{};
 };
 
 }  // namespace neon

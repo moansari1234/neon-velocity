@@ -1,5 +1,7 @@
 #pragma once
 
+#include "audio/FFTProcessor.hpp"
+#include "audio/SynthTrackGenerator.hpp"
 #include "core/GameState.hpp"
 
 #include <array>
@@ -23,6 +25,30 @@ struct UiRect {
     }
 };
 
+/// Read-only Phase 2 audio telemetry snapshot rendered in the compact debug strip.
+struct AudioOverlayState {
+    const char* trackTitle = "Loading...";
+    const char* musicalKey = "";
+    float detectedBpm = 108.0f;
+    double playbackTimeSec = 0.0;
+    double durationSec = 0.0;
+    std::size_t beatCount = 0;
+    std::size_t obstacleCount = 0;
+    bool isPlaying = false;
+    bool isLoading = true;
+    const SpectrumFrame* spectrum = nullptr;
+};
+
+/// One-frame UI actions emitted by the Phase 2 audio overlay.
+struct AudioOverlayActions {
+    int32_t trackStepDelta = 0;  // -1 prev, +1 next
+    bool togglePlayPause = false;
+    bool seekRequested = false;
+    double seekTargetSec = 0.0;
+    bool triggerOrbSfx = false;
+    bool triggerCrashSfx = false;
+};
+
 /// Dear ImGui synthwave overlay & screen router (OpenGL ES 3.0 backend).
 class UIManager {
 public:
@@ -43,6 +69,8 @@ public:
     void renderPhase1Overlay(const FrameTimingStats& stats,
                              VehicleController& vehicle,
                              InputManager& input) noexcept;
+    void renderPhase2AudioOverlay(const AudioOverlayState& audioState,
+                                  AudioOverlayActions& outActions) noexcept;
     void endFrame() noexcept;
 
     bool isInitialized() const noexcept { return initialized_; }

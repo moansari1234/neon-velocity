@@ -1,5 +1,11 @@
 #pragma once
 
+#include "audio/AudioDecoder.hpp"
+#include "audio/AudioEngine.hpp"
+#include "audio/BeatMap.hpp"
+#include "audio/FFTProcessor.hpp"
+#include "audio/OfflineBeatAnalyzer.hpp"
+#include "audio/SynthTrackGenerator.hpp"
 #include "core/GameState.hpp"
 #include "core/InputManager.hpp"
 #include "core/Time.hpp"
@@ -9,7 +15,12 @@
 #include "render/Renderer.hpp"
 #include "ui/UIManager.hpp"
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
+#include <thread>
 
 struct android_app;
 
@@ -38,6 +49,12 @@ private:
     void tickAndRender(android_app* app);
     void updateWindowMetrics(android_app* app);
 
+    void startAudioWorker();
+    void stopAudioWorker() noexcept;
+    void requestTrackIndex(int32_t index) noexcept;
+    void audioWorkerLoop();
+    void updateLiveSpectrum(float dtSec) noexcept;
+
     AndroidBridge bridge_;
     Clock clock_;
     InputManager input_;
@@ -45,6 +62,32 @@ private:
     Camera camera_;
     Renderer renderer_;
     UIManager uiManager_;
+
+    AudioEngine audioEngine_;
+    AudioDecoder audioDecoder_;
+    SynthTrackGenerator synthGen_;
+    FFTProcessor fftProcessor_;
+    OfflineBeatAnalyzer beatAnalyzer_;
+
+    std::array<float, FFTConstants::kWindowSize> liveFftWindow_{};
+    std::array<float, 512> livePopScratch_{};
+    SpectrumFrame liveSpectrum_{};
+    float liveBassPulse_ = 0.0f;
+    float liveSmoothEnergy_ = 0.20f;
+
+    std::mutex workerMutex_;
+    std::condition_variable workerCv_;
+    std::thread audioWorkerThread_;
+    bool workerStop_ = false;
+    bool hasPendingTrackRequest_ = false;
+    int32_t requestedTrackIdx_ = 0;
+
+    std::atomic<int32_t> activeTrackIdx_{0};
+    std::atomic<bool> trackLoading_{true};
+    std::atomic<bool> userPaused_{false};
+    std::atomic<float> activeTrackBpm_{108.0f};
+    std::atomic<std::size_t> activeBeatCount_{0};
+    std::atomic<std::size_t> activeObstacleCount_{0};
 
     bool hasWindow_ = false;
     bool hasFocus_ = false;

@@ -53,6 +53,12 @@ public:
         densityScale_ = (densityScale > 0.5f) ? densityScale : 1.0f;
     }
 
+    /// Feeds live FFT bass pulse [0, 1] from AudioEngine into road shaders.
+    void setAudioReactivePulse(float bassPulse, bool active) noexcept {
+        audioBassPulse_ = bassPulse;
+        hasLiveAudioPulse_ = active;
+    }
+
     bool isReady() const noexcept { return ready_; }
     int32_t width() const noexcept { return width_; }
     int32_t height() const noexcept { return height_; }
@@ -86,6 +92,8 @@ private:
     std::array<glm::vec3, 4> wheelOffsets_{};
 
     SceneUniformData uboData_{};
+    float audioBassPulse_ = 0.0f;
+    bool hasLiveAudioPulse_ = false;
 };
 
 }  // namespace neon

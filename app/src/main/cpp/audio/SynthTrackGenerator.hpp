@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -24,20 +26,25 @@ struct SynthTrackDescriptor {
     float durationSec = 135.0f;
 };
 
-/// Stub interface for Phase 2 deterministic procedural synthwave WAV generator.
+/// Deterministic zero-dependency procedural synthwave track synthesizer and WAV cache.
 class SynthTrackGenerator {
 public:
     static constexpr std::size_t kTrackCount = 5;
+    static constexpr int32_t kDefaultSampleRateHz = 44100;
 
-    virtual ~SynthTrackGenerator() = default;
+    SynthTrackGenerator() noexcept = default;
+    ~SynthTrackGenerator() = default;
 
-    virtual SynthTrackDescriptor getDescriptor(SynthTrackId id) const noexcept = 0;
-    virtual bool synthesizeTrackToPcm(SynthTrackId id,
-                                      std::vector<float>& outStereoInterleaved,
-                                      int32_t sampleRateHz = 44100) = 0;
-    virtual bool ensureCachedWav(SynthTrackId id,
-                                 const std::string& cacheDir,
-                                 std::string& outWavPath) = 0;
+    SynthTrackDescriptor getDescriptor(SynthTrackId id) const noexcept;
+    static SynthTrackId trackIdFromIndex(std::size_t index) noexcept;
+
+    bool synthesizeTrackToPcm(SynthTrackId id,
+                              std::vector<float>& outStereoInterleaved,
+                              int32_t sampleRateHz = kDefaultSampleRateHz);
+
+    bool ensureCachedWav(SynthTrackId id,
+                         const std::string& cacheDir,
+                         std::string& outWavPath);
 };
 
 }  // namespace neon

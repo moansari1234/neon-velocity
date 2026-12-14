@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(NeonVelocityTests LANGUAGES CXX)
+project(NeonVelocityTests LANGUAGES C CXX)
 
 include(FetchContent)
 include(CTest)
@@ -24,6 +24,7 @@ FetchContent_MakeAvailable(Catch2)
 
 add_executable(neonvelocity_tests
     test_phase1.cpp
+    test_audio_dsp.cpp
 )
 
 target_link_libraries(neonvelocity_tests

@@ -3,7 +3,9 @@
 #include "audio/BeatMap.hpp"
 #include "gameplay/RaceMode.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace neon {
 
@@ -18,16 +20,32 @@ struct AnalyzerConfig {
     double safeLaneWindowSec = 0.30;
 };
 
-/// Stub interface for Phase 2 OfflineBeatAnalyzer (Pipeline A).
+/// Offline spectral flux onset detector, BPM autocorrelator, Unblockable Highway
+/// BeatMap builder, and JSON cache serializer (Pipeline A).
 class OfflineBeatAnalyzer {
 public:
-    virtual ~OfflineBeatAnalyzer() = default;
+    OfflineBeatAnalyzer() noexcept = default;
+    ~OfflineBeatAnalyzer() = default;
 
-    virtual BeatMap analyzeMonoPcm(const float* monoSamples,
-                                   std::size_t sampleCount,
-                                   const TrackMetadata& metadata,
-                                   RaceModeId mode,
-                                   const AnalyzerConfig& config = {}) = 0;
+    BeatMap analyzeMonoPcm(const float* monoSamples,
+                           std::size_t sampleCount,
+                           const TrackMetadata& metadata,
+                           RaceModeId mode,
+                           const AnalyzerConfig& config = {});
+
+    BeatMap analyzeOrLoadCached(const float* monoSamples,
+                                std::size_t sampleCount,
+                                const TrackMetadata& metadata,
+                                RaceModeId mode,
+                                const std::string& cacheDir,
+                                const AnalyzerConfig& config = {});
+
+    static std::string computeSha256Hex(const uint8_t* data, std::size_t sizeBytes);
+    static std::string computeFileHash(const std::string& filePath, const std::string& displayName);
+    static std::string computeCacheKey(const std::string& idHash, RaceModeId mode);
+
+    static bool saveBeatMapJson(const BeatMap& beatMap, const std::string& jsonPath);
+    static bool loadBeatMapJson(const std::string& jsonPath, BeatMap& outBeatMap);
 };
 
 }  // namespace neon

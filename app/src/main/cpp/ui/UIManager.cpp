@@ -238,6 +238,97 @@ void UIManager::renderPhase1Overlay(const FrameTimingStats& stats,
     }
 }
 
+void UIManager::renderPhase2AudioOverlay(const AudioOverlayState& audioState,
+                                         AudioOverlayActions& outActions) noexcept {
+    outActions = AudioOverlayActions{};
+    if (!initialized_) {
+        return;
+    }
+
+    const float pad = 14.0f * std::clamp(densityScale_ * 0.5f, 0.8f, 1.6f);
+    const float buttonH = 34.0f * std::clamp(densityScale_ * 0.55f, 0.85f, 1.45f);
+    constexpr ImGuiWindowFlags kHudFlags = ImGuiWindowFlags_NoDecoration |
+                                           ImGuiWindowFlags_AlwaysAutoResize |
+                                           ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoFocusOnAppearing |
+                                           ImGuiWindowFlags_NoNav |
+                                           ImGuiWindowFlags_NoMove;
+
+    ImGui::SetNextWindowPos(ImVec2(pad, pad * 6.0f), ImGuiCond_Always);
+    if (ImGui::Begin("##Phase2AudioDeck", nullptr, kHudFlags)) {
+        const int curSec = static_cast<int>(audioState.playbackTimeSec);
+        const int totSec = static_cast<int>(audioState.durationSec);
+        char line[128];
+        if (audioState.isLoading) {
+            std::snprintf(line, sizeof(line), "SYNTH ENGINE  |  Generating %s...",
+                          audioState.trackTitle ? audioState.trackTitle : "Track");
+        } else {
+            std::snprintf(line, sizeof(line), "%s (%s)  |  %.1f BPM  |  %d:%02d / %d:%02d",
+                          audioState.trackTitle ? audioState.trackTitle : "Track",
+                          audioState.musicalKey ? audioState.musicalKey : "",
+                          audioState.detectedBpm,
+                          curSec / 60, curSec % 60,
+                          totSec / 60, totSec % 60);
+        }
+        ImGui::TextColored(ImVec4(0.0f, 0.941f, 1.0f, 1.0f), "%s", line);
+
+        char mapInfo[96];
+        std::snprintf(mapInfo, sizeof(mapInfo), "BeatMap: %zu orbs  |  %zu barriers",
+                      audioState.beatCount, audioState.obstacleCount);
+        ImGui::TextColored(ImVec4(0.75f, 0.82f, 0.95f, 0.90f), "%s", mapInfo);
+
+        if (ImGui::Button("<<", ImVec2(0.0f, buttonH))) {
+            outActions.trackStepDelta = -1;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(audioState.isPlaying ? "PAUSE" : "PLAY", ImVec2(0.0f, buttonH))) {
+            outActions.togglePlayPause = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(">>", ImVec2(0.0f, buttonH))) {
+            outActions.trackStepDelta = +1;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("+15s", ImVec2(0.0f, buttonH))) {
+            outActions.seekRequested = true;
+            outActions.seekTargetSec = audioState.playbackTimeSec + 15.0;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("ORB", ImVec2(0.0f, buttonH))) {
+            outActions.triggerOrbSfx = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("CRASH", ImVec2(0.0f, buttonH))) {
+            outActions.triggerCrashSfx = true;
+        }
+
+        // 32-band KissFFT equalizer strip rendered cleanly via DrawList
+        if (audioState.spectrum != nullptr) {
+            const float eqW = 240.0f * std::clamp(densityScale_ * 0.55f, 0.9f, 1.5f);
+            const float eqH = 34.0f * std::clamp(densityScale_ * 0.55f, 0.9f, 1.5f);
+            const ImVec2 p0 = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(eqW, eqH));
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            draw->AddRectFilled(p0, ImVec2(p0.x + eqW, p0.y + eqH), IM_COL32(8, 10, 24, 180), 4.0f);
+            const float barSlot = eqW / static_cast<float>(FFTConstants::kNumBands);
+            for (std::size_t b = 0; b < FFTConstants::kNumBands; ++b) {
+                const float level = std::clamp(audioState.spectrum->bands[b], 0.02f, 1.0f);
+                const float bx0 = p0.x + static_cast<float>(b) * barSlot + 1.0f;
+                const float bx1 = bx0 + std::max(2.0f, barSlot - 2.0f);
+                const float by1 = p0.y + eqH - 2.0f;
+                const float by0 = by1 - level * (eqH - 4.0f);
+                const ImU32 col = (b < 8u)
+                                      ? IM_COL32(255, 0, 127, 235)
+                                      : IM_COL32(0, 240, 255, 225);
+                draw->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), col, 1.5f);
+            }
+        }
+
+        recordCurrentWindowRect(1);
+    }
+    ImGui::End();
+}
+
 void UIManager::endFrame() noexcept {
     if (!initialized_) {
         return;

@@ -71,4 +71,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.games:games-activity:4.4.2")
+    implementation("com.google.oboe:oboe:1.11.2")
 }

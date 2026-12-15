@@ -33,12 +33,13 @@ public:
     void destroy() noexcept;
     void bind() const noexcept;
 
-    /// Binds uniform block `SceneUniforms` (if present) to UBO binding point 0.
+    /// Binds `SceneUniforms` (binding 0) and `SpectrumUniforms` (binding 1) if present.
     void bindSceneUniformBlock(GLuint bindingPoint = 0) const noexcept;
 
     void setModelMatrix(const glm::mat4& model) const noexcept;
     void setBodyColor(const glm::vec4& color) const noexcept;
     void setTrimColor(const glm::vec4& color) const noexcept;
+    void setDrawMode(float drawMode) const noexcept;
 
     GLint uniformLocation(const char* name) const noexcept;
     bool isValid() const noexcept { return program_ != 0; }
@@ -56,6 +57,7 @@ private:
     GLint locModel_ = -1;
     GLint locBodyColor_ = -1;
     GLint locTrimColor_ = -1;
+    GLint locDrawMode_ = -1;
 };
 
 }  // namespace neon

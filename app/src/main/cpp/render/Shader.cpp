@@ -18,11 +18,13 @@ Shader::Shader(Shader&& other) noexcept
     : program_(other.program_)
     , locModel_(other.locModel_)
     , locBodyColor_(other.locBodyColor_)
-    , locTrimColor_(other.locTrimColor_) {
+    , locTrimColor_(other.locTrimColor_)
+    , locDrawMode_(other.locDrawMode_) {
     other.program_ = 0;
     other.locModel_ = -1;
     other.locBodyColor_ = -1;
     other.locTrimColor_ = -1;
+    other.locDrawMode_ = -1;
 }
 
 Shader& Shader::operator=(Shader&& other) noexcept {
@@ -32,10 +34,12 @@ Shader& Shader::operator=(Shader&& other) noexcept {
         locModel_ = other.locModel_;
         locBodyColor_ = other.locBodyColor_;
         locTrimColor_ = other.locTrimColor_;
+        locDrawMode_ = other.locDrawMode_;
         other.program_ = 0;
         other.locModel_ = -1;
         other.locBodyColor_ = -1;
         other.locTrimColor_ = -1;
+        other.locDrawMode_ = -1;
     }
     return *this;
 }
@@ -76,15 +80,23 @@ GLuint Shader::compileStage(GLenum type, const char* source, const char* label) 
 
     GLint compiled = GL_FALSE;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    GLint logLen = 0;
+    glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &logLen);
     if (compiled != GL_TRUE) {
-        GLint logLen = 0;
-        glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &logLen);
         std::string infoLog(static_cast<std::size_t>(std::max(1, logLen)), '\0');
         glGetShaderInfoLog(shader, logLen, nullptr, infoLog.data());
         __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                             "Shader compile error (%s): %s", label, infoLog.c_str());
         glDeleteShader(shader);
         return 0;
+    }
+    if (logLen > 1) {
+        std::string warnLog(static_cast<std::size_t>(logLen), '\0');
+        glGetShaderInfoLog(shader, logLen, nullptr, warnLog.data());
+        if (!warnLog.empty() && warnLog[0] != '\0') {
+            __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                "Shader compile warning (%s): %s", label, warnLog.c_str());
+        }
     }
     return shader;
 }
@@ -148,6 +160,7 @@ void Shader::destroy() noexcept {
     locModel_ = -1;
     locBodyColor_ = -1;
     locTrimColor_ = -1;
+    locDrawMode_ = -1;
 }
 
 void Shader::bind() const noexcept {
@@ -162,6 +175,10 @@ void Shader::bindSceneUniformBlock(GLuint bindingPoint) const noexcept {
     if (blockIdx != GL_INVALID_INDEX) {
         glUniformBlockBinding(program_, blockIdx, bindingPoint);
     }
+    const GLuint specIdx = glGetUniformBlockIndex(program_, "SpectrumUniforms");
+    if (specIdx != GL_INVALID_INDEX) {
+        glUniformBlockBinding(program_, specIdx, bindingPoint + 1u);
+    }
 }
 
 void Shader::cacheUniformLocations() noexcept {
@@ -171,6 +188,7 @@ void Shader::cacheUniformLocations() noexcept {
     locModel_ = glGetUniformLocation(program_, "uModel");
     locBodyColor_ = glGetUniformLocation(program_, "uBodyColor");
     locTrimColor_ = glGetUniformLocation(program_, "uTrimColor");
+    locDrawMode_ = glGetUniformLocation(program_, "uDrawMode");
 }
 
 void Shader::setModelMatrix(const glm::mat4& model) const noexcept {
@@ -191,6 +209,12 @@ void Shader::setTrimColor(const glm::vec4& color) const noexcept {
     }
 }
 
+void Shader::setDrawMode(float drawMode) const noexcept {
+    if (locDrawMode_ >= 0) {
+        glUniform1f(locDrawMode_, drawMode);
+    }
+}
+
 GLint Shader::uniformLocation(const char* name) const noexcept {
     if (program_ == 0 || !name) {
         return -1;
@@ -204,6 +228,7 @@ GLuint Shader::release() noexcept {
     locModel_ = -1;
     locBodyColor_ = -1;
     locTrimColor_ = -1;
+    locDrawMode_ = -1;
     return id;
 }
 

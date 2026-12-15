@@ -145,7 +145,8 @@ void UIManager::beginFrame(float dtSec) noexcept {
 
 void UIManager::renderPhase1Overlay(const FrameTimingStats& stats,
                                     VehicleController& vehicle,
-                                    InputManager& input) noexcept {
+                                    InputManager& input,
+                                    const char* vehicleName) noexcept {
     if (!initialized_) {
         return;
     }
@@ -168,8 +169,10 @@ void UIManager::renderPhase1Overlay(const FrameTimingStats& stats,
         char line2[64];
         std::snprintf(line1, sizeof(line1), "NEON VELOCITY  |  %.0f FPS (%.2f ms)",
                       stats.fps, stats.frameTimeMs);
-        std::snprintf(line2, sizeof(line2), "VECTOR-84  |  LANE: %s  |  %.1f u/s",
-                      kLaneNames[laneIdx], vehicle.forwardSpeed());
+        std::snprintf(line2, sizeof(line2), "%s  |  LANE: %s  |  %.1f u/s",
+                      vehicleName ? vehicleName : "VECTOR-84",
+                      kLaneNames[laneIdx],
+                      vehicle.forwardSpeed());
 
         ImGui::TextColored(ImVec4(0.0f, 0.941f, 1.0f, 1.0f), "%s", line1);
         ImGui::TextColored(ImVec4(1.0f, 0.28f, 0.68f, 1.0f), "%s", line2);
@@ -526,6 +529,65 @@ void UIManager::renderPhase3RaceHud(const RaceHudState& hudState,
         }
         ImGui::End();
     }
+}
+
+void UIManager::renderPhase4RosterOverlay(const RosterOverlayState& rosterState,
+                                          RosterOverlayActions& outActions) noexcept {
+    outActions = RosterOverlayActions{};
+    if (!initialized_) {
+        return;
+    }
+
+    const float pad = 14.0f * std::clamp(densityScale_ * 0.5f, 0.8f, 1.6f);
+    const float buttonH = 32.0f * std::clamp(densityScale_ * 0.55f, 0.85f, 1.40f);
+    constexpr ImGuiWindowFlags kHudFlags = ImGuiWindowFlags_NoDecoration |
+                                           ImGuiWindowFlags_AlwaysAutoResize |
+                                           ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoFocusOnAppearing |
+                                           ImGuiWindowFlags_NoNav |
+                                           ImGuiWindowFlags_NoMove;
+
+    ImGui::SetNextWindowPos(ImVec2(static_cast<float>(widthPx_) - pad, pad * 6.0f),
+                            ImGuiCond_Always,
+                            ImVec2(1.0f, 0.0f));
+    if (ImGui::Begin("##Phase4RosterBar", nullptr, kHudFlags)) {
+        const VehicleSpec& vSpec = Catalog::vehicle(rosterState.vehicleId);
+        const MapSpec& mSpec = Catalog::map(rosterState.mapId);
+        const PaletteSpec& pSpec = Catalog::palette(rosterState.paletteId);
+
+        if (ImGui::Button("<##VehPrev", ImVec2(0.0f, buttonH))) {
+            outActions.vehicleDelta = -1;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(">##VehNext", ImVec2(0.0f, buttonH))) {
+            outActions.vehicleDelta = +1;
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.0f, 0.941f, 1.0f, 1.0f), "CAR: %s", vSpec.displayName);
+
+        if (ImGui::Button("<##MapPrev", ImVec2(0.0f, buttonH))) {
+            outActions.mapDelta = -1;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(">##MapNext", ImVec2(0.0f, buttonH))) {
+            outActions.mapDelta = +1;
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.36f, 0.76f, 1.0f), "MAP: %s", mSpec.displayName);
+
+        if (ImGui::Button("<##PalPrev", ImVec2(0.0f, buttonH))) {
+            outActions.paletteDelta = -1;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(">##PalNext", ImVec2(0.0f, buttonH))) {
+            outActions.paletteDelta = +1;
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.95f, 0.86f, 0.35f, 1.0f), "PAL: %s", pSpec.displayName);
+
+        recordCurrentWindowRect(4);
+    }
+    ImGui::End();
 }
 
 void UIManager::endFrame() noexcept {

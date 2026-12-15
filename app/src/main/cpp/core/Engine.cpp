@@ -67,6 +67,7 @@ void Engine::run(android_app* app) {
     startAudioWorker();
 
     vehicle_.reset(1);
+    vehicle_.setHoverbikeMode(Catalog::vehicle(activeVehicleId_).isHoverbike);
     trackGen_.reset();
     camera_.reset();
     particles_.init();
@@ -533,15 +534,25 @@ void Engine::tickAndRender(android_app* app) {
 
             raceSession_.step(raceAudioTime, kFixedDt, vehicle_.targetLane());
 
-            // Continuous twin wheel light trails streaming behind rear tires
+            // Continuous light trails streaming behind rear tires (single central ribbon for Pulse-X hoverbike)
             trailEmitAccumSec_ += kFixedDt;
             if (trailEmitAccumSec_ >= 0.018f) {
                 trailEmitAccumSec_ -= 0.018f;
                 const float carX = vehicle_.positionX();
-                const glm::vec3 leftRear(carX - 0.94f, 0.14f, 1.45f);
-                const glm::vec3 rightRear(carX + 0.94f, 0.14f, 1.45f);
-                const glm::vec4 trailCol(0.0f, 0.941f, 1.0f, 1.0f);
-                particles_.emitWheelTrail(leftRear, rightRear, trailCol, overdriveFactor);
+                const PaletteColors palCols = Catalog::resolvePaletteColors(
+                    activePaletteId_, static_cast<float>(frameStartSec), activeTrackBpm_.load(std::memory_order_acquire));
+                const glm::vec4 trailCol = glm::mix(
+                    Catalog::defaultVehicleColors(activeVehicleId_).trail,
+                    palCols.secondary,
+                    0.70f);
+                if (Catalog::vehicle(activeVehicleId_).isHoverbike) {
+                    const glm::vec3 centerRear(carX, 0.24f, 1.66f);
+                    particles_.emitWheelTrail(centerRear, centerRear, trailCol, overdriveFactor);
+                } else {
+                    const glm::vec3 leftRear(carX - 0.94f, 0.14f, 1.45f);
+                    const glm::vec3 rightRear(carX + 0.94f, 0.14f, 1.45f);
+                    particles_.emitWheelTrail(leftRear, rightRear, trailCol, overdriveFactor);
+                }
             }
 
             particles_.step(kFixedDt, vehicle_.forwardSpeed());
@@ -608,7 +619,12 @@ void Engine::tickAndRender(android_app* app) {
     const double renderStartSec = simEndSec;
     const float elapsedTimeSec = static_cast<float>(frameStartSec);
 
-    renderer_.setAudioReactivePulse(liveBassPulse_, audioEngine_.isPlaying());
+    renderer_.setActiveLoadout(activeVehicleId_, activeMapId_, activePaletteId_);
+    renderer_.setAudioReactiveState(
+        liveBassPulse_,
+        audioEngine_.isPlaying(),
+        &liveSpectrum_,
+        activeTrackBpm_.load(std::memory_order_acquire));
     renderer_.beginFrame();
     renderer_.renderScene(vehicle_,
                           camera_,
@@ -642,13 +658,41 @@ void Engine::tickAndRender(android_app* app) {
     hudState.trackTitle = currDesc.title;
     hudState.isLoading = loadingNow;
 
+    RosterOverlayState rosterState;
+    rosterState.vehicleId = activeVehicleId_;
+    rosterState.mapId = activeMapId_;
+    rosterState.paletteId = activePaletteId_;
+
     AudioOverlayActions audioActions{};
     RaceHudActions hudActions{};
+    RosterOverlayActions rosterActions{};
     uiManager_.beginFrame(static_cast<float>(dtSec));
-    uiManager_.renderPhase1Overlay(timingStats_, vehicle_, input_);
+    uiManager_.renderPhase1Overlay(
+        timingStats_, vehicle_, input_, Catalog::vehicle(activeVehicleId_).displayName);
     uiManager_.renderPhase2AudioOverlay(audioState, audioActions);
     uiManager_.renderPhase3RaceHud(hudState, hudActions);
+    uiManager_.renderPhase4RosterOverlay(rosterState, rosterActions);
     uiManager_.endFrame();
+
+    if (rosterActions.vehicleDelta != 0) {
+        constexpr int32_t kVehCount = static_cast<int32_t>(Catalog::kVehicleCount);
+        const int32_t nextVeh =
+            ((static_cast<int32_t>(activeVehicleId_) + rosterActions.vehicleDelta) % kVehCount + kVehCount) % kVehCount;
+        activeVehicleId_ = static_cast<VehicleId>(nextVeh);
+        vehicle_.setHoverbikeMode(Catalog::vehicle(activeVehicleId_).isHoverbike);
+    }
+    if (rosterActions.mapDelta != 0) {
+        constexpr int32_t kMapCount = static_cast<int32_t>(Catalog::kMapCount);
+        const int32_t nextMap =
+            ((static_cast<int32_t>(activeMapId_) + rosterActions.mapDelta) % kMapCount + kMapCount) % kMapCount;
+        activeMapId_ = static_cast<MapId>(nextMap);
+    }
+    if (rosterActions.paletteDelta != 0) {
+        constexpr int32_t kPalCount = static_cast<int32_t>(Catalog::kPaletteCount);
+        const int32_t nextPal =
+            ((static_cast<int32_t>(activePaletteId_) + rosterActions.paletteDelta) % kPalCount + kPalCount) % kPalCount;
+        activePaletteId_ = static_cast<PaletteId>(nextPal);
+    }
 
     if (hudActions.modeChangeRequested) {
         userPaused_.store(false, std::memory_order_release);

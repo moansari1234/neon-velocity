@@ -3,6 +3,7 @@
 #include "audio/FFTProcessor.hpp"
 #include "audio/SynthTrackGenerator.hpp"
 #include "core/GameState.hpp"
+#include "gameplay/Catalog.hpp"
 #include "gameplay/RaceMode.hpp"
 #include "gameplay/RaceSession.hpp"
 
@@ -67,6 +68,20 @@ struct RaceHudActions {
     bool nextTrackRequested = false;
 };
 
+/// Live Phase 4 Vehicle / Map / Palette roster selector state.
+struct RosterOverlayState {
+    VehicleId vehicleId = VehicleId::Vector84;
+    MapId mapId = MapId::OutrunSunset;
+    PaletteId paletteId = PaletteId::OutrunClassic;
+};
+
+/// One-frame actions emitted by Phase 4 Roster switcher.
+struct RosterOverlayActions {
+    int32_t vehicleDelta = 0;
+    int32_t mapDelta = 0;
+    int32_t paletteDelta = 0;
+};
+
 /// Dear ImGui synthwave overlay & screen router (OpenGL ES 3.0 backend).
 class UIManager {
 public:
@@ -86,11 +101,14 @@ public:
     void beginFrame(float dtSec) noexcept;
     void renderPhase1Overlay(const FrameTimingStats& stats,
                              VehicleController& vehicle,
-                             InputManager& input) noexcept;
+                             InputManager& input,
+                             const char* vehicleName = "VECTOR-84") noexcept;
     void renderPhase2AudioOverlay(const AudioOverlayState& audioState,
                                   AudioOverlayActions& outActions) noexcept;
     void renderPhase3RaceHud(const RaceHudState& hudState,
                              RaceHudActions& outActions) noexcept;
+    void renderPhase4RosterOverlay(const RosterOverlayState& rosterState,
+                                   RosterOverlayActions& outActions) noexcept;
     void endFrame() noexcept;
 
     bool isInitialized() const noexcept { return initialized_; }

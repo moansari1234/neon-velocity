@@ -9,6 +9,7 @@
 #include "core/GameState.hpp"
 #include "core/InputManager.hpp"
 #include "core/Time.hpp"
+#include "gameplay/Catalog.hpp"
 #include "gameplay/RaceMode.hpp"
 #include "gameplay/RaceSession.hpp"
 #include "gameplay/TrackGenerator.hpp"
@@ -81,6 +82,9 @@ private:
 
     BeatMap activeBeatMap_;
     RaceModeId activeRaceMode_ = RaceModeId::Standard;
+    VehicleId activeVehicleId_ = VehicleId::Vector84;
+    MapId activeMapId_ = MapId::OutrunSunset;
+    PaletteId activePaletteId_ = PaletteId::OutrunClassic;
     std::size_t sectionCursor_ = 0;
     float trailEmitAccumSec_ = 0.0f;
     double postTrackTimerSec_ = 0.0;

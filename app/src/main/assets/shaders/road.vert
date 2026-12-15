@@ -12,7 +12,8 @@ layout(std140) uniform SceneUniforms {
     vec4 uTimeParams;      // x: uTrackPhase, y: uScrollZ, z: uTime, w: uBassPulse
     vec4 uPrimaryColor;
     vec4 uSecondaryColor;
-    vec4 uCameraPos;
+    vec4 uCameraPos;       // xyz: pos, w: aspectRatio
+    vec4 uEffectParams;    // x: uOverdriveFactor, y: uHitFlashFactor, z: uInvulnAlpha, w: uSmoothEnergy
 };
 
 out vec3 vLocalPos;

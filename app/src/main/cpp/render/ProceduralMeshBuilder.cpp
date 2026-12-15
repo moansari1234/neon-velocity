@@ -328,13 +328,80 @@ MeshData ProceduralMeshBuilder::buildFullscreenQuad() {
 }
 
 MeshData ProceduralMeshBuilder::buildBeatOrb() {
-    // Full implementation in Phase 3.
-    return {};
+    MeshData orb;
+    // 24-triangle diamond orb (20..40 tri budget):
+    // 8-triangle inner octahedral crystal core (emissiveMask = 2.0f -> bright white core)
+    // + 16-triangle faceted equatorial neon energy ring (emissiveMask = 1.35f -> outer neon aura)
+    const glm::vec3 top(0.0f, 0.72f, 0.0f);
+    const glm::vec3 bot(0.0f, -0.72f, 0.0f);
+    const std::array<glm::vec3, 4> coreRing = {{
+        {0.0f, 0.0f, 0.44f},
+        {0.44f, 0.0f, 0.0f},
+        {0.0f, 0.0f, -0.44f},
+        {-0.44f, 0.0f, 0.0f},
+    }};
+    for (std::size_t i = 0; i < 4; ++i) {
+        const glm::vec3& a = coreRing[i];
+        const glm::vec3& b = coreRing[(i + 1u) % 4u];
+        appendTri(orb, a, b, top, computeFaceNormal(a, b, top), 2.0f);
+        appendTri(orb, b, a, bot, computeFaceNormal(b, a, bot), 2.0f);
+    }
+
+    // Faceted 8-segment outer neon aura collar tilted slightly around Z for silhouette pop
+    constexpr int32_t kSegs = 8;
+    constexpr float kOuterR = 0.66f;
+    constexpr float kHalfH = 0.14f;
+    for (int32_t i = 0; i < kSegs; ++i) {
+        const float a0 = (static_cast<float>(i) / static_cast<float>(kSegs)) * 2.0f * kPi;
+        const float a1 = (static_cast<float>(i + 1) / static_cast<float>(kSegs)) * 2.0f * kPi;
+        const glm::vec3 p0b(kOuterR * std::cos(a0), -kHalfH, kOuterR * std::sin(a0));
+        const glm::vec3 p1b(kOuterR * std::cos(a1), -kHalfH, kOuterR * std::sin(a1));
+        const glm::vec3 p1t(kOuterR * 0.92f * std::cos(a1), kHalfH, kOuterR * 0.92f * std::sin(a1));
+        const glm::vec3 p0t(kOuterR * 0.92f * std::cos(a0), kHalfH, kOuterR * 0.92f * std::sin(a0));
+        const glm::vec3 n = glm::normalize(glm::vec3(std::cos(0.5f * (a0 + a1)), 0.15f, std::sin(0.5f * (a0 + a1))));
+        appendQuad(orb, p0b, p1b, p1t, p0t, n, 1.35f);
+    }
+    return orb;
 }
 
 MeshData ProceduralMeshBuilder::buildObstacleBarrier() {
-    // Full implementation in Phase 3.
-    return {};
+    MeshData obs;
+    // Distinct red/amber chevron hazard barrier spanning 1 lane: width = 2.6f, height = 1.6f
+    // Dark armored base plinth
+    appendBox(obs, {-1.30f, 0.00f, -0.34f}, {1.30f, 0.18f, 0.34f}, 0.0f);
+
+    // Left & right angled armored chevron pylons (width = 2.60f total, height = 1.60f)
+    appendBox(obs, {-1.30f, 0.18f, -0.28f}, {-0.96f, 1.60f, 0.28f}, 0.0f);
+    appendBox(obs, {0.96f, 0.18f, -0.28f}, {1.30f, 1.60f, 0.28f}, 0.0f);
+
+    // Top structural crossbar
+    appendBox(obs, {-1.26f, 1.42f, -0.22f}, {1.26f, 1.60f, 0.22f}, 0.0f);
+
+    // Emissive warning side trim strips (emissiveMask = 1.55f)
+    appendBox(obs, {-1.32f, 0.22f, -0.30f}, {-1.24f, 1.56f, 0.30f}, 1.55f);
+    appendBox(obs, {1.24f, 0.22f, -0.30f}, {1.32f, 1.56f, 0.30f}, 1.55f);
+
+    // Twin glowing horizontal hazard laser beams (emissiveMask = 1.80f)
+    appendBox(obs, {-0.98f, 0.44f, -0.14f}, {0.98f, 0.62f, 0.14f}, 1.80f);
+    appendBox(obs, {-0.98f, 1.02f, -0.14f}, {0.98f, 1.20f, 0.14f}, 1.80f);
+
+    // Center warning diamond emblem bridging the two beams (emissiveMask = 1.95f)
+    const glm::vec3 dTop(0.0f, 1.32f, 0.0f);
+    const glm::vec3 dBot(0.0f, 0.32f, 0.0f);
+    const glm::vec3 dL(-0.34f, 0.82f, 0.0f);
+    const glm::vec3 dR(0.34f, 0.82f, 0.0f);
+    const glm::vec3 dF(0.0f, 0.82f, 0.24f);
+    const glm::vec3 dB(0.0f, 0.82f, -0.24f);
+    appendTri(obs, dL, dF, dTop, computeFaceNormal(dL, dF, dTop), 1.95f);
+    appendTri(obs, dF, dR, dTop, computeFaceNormal(dF, dR, dTop), 1.95f);
+    appendTri(obs, dR, dF, dBot, computeFaceNormal(dR, dF, dBot), 1.95f);
+    appendTri(obs, dF, dL, dBot, computeFaceNormal(dF, dL, dBot), 1.95f);
+    appendTri(obs, dR, dB, dTop, computeFaceNormal(dR, dB, dTop), 1.95f);
+    appendTri(obs, dB, dL, dTop, computeFaceNormal(dB, dL, dTop), 1.95f);
+    appendTri(obs, dL, dB, dBot, computeFaceNormal(dL, dB, dBot), 1.95f);
+    appendTri(obs, dB, dR, dBot, computeFaceNormal(dB, dR, dBot), 1.95f);
+
+    return obs;
 }
 
 VehicleMeshes ProceduralMeshBuilder::buildApexV8() {

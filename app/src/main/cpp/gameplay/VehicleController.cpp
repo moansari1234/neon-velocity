@@ -17,6 +17,8 @@ void VehicleController::reset(int32_t startLane) noexcept {
     rollDeg_ = 0.0f;
     prevRollDeg_ = 0.0f;
     pitchDeg_ = 0.0f;
+    prevPitchDeg_ = 0.0f;
+    overdriveVisual_ = 0.0f;
     forwardSpeed_ = kBaseSpeed;
     distanceTraveled_ = 0.0f;
     prevDistanceTraveled_ = 0.0f;
@@ -59,6 +61,7 @@ void VehicleController::step(float dtSec,
 
     prevPosX_ = posX_;
     prevRollDeg_ = rollDeg_;
+    prevPitchDeg_ = pitchDeg_;
     prevDistanceTraveled_ = distanceTraveled_;
 
     const float targetX = laneToX(targetLane_);
@@ -71,6 +74,7 @@ void VehicleController::step(float dtSec,
     rollDeg_ = std::clamp(-velX_ * kBankVelocityScale, -maxBankDeg_, maxBankDeg_);
 
     const float clampedOverdrive = std::clamp(overdriveFactor, 0.0f, 1.0f);
+    overdriveVisual_ += (clampedOverdrive - overdriveVisual_) * std::min(1.0f, dtSec * 8.0f);
     const float targetPitch = 2.5f * clampedOverdrive;
     const float pitchLerp = std::min(1.0f, dtSec * 10.0f);
     pitchDeg_ += (targetPitch - pitchDeg_) * pitchLerp;

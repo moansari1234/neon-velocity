@@ -60,6 +60,8 @@ public:
     float rollDeg() const noexcept { return rollDeg_; }
     float prevRollDeg() const noexcept { return prevRollDeg_; }
     float pitchDeg() const noexcept { return pitchDeg_; }
+    float prevPitchDeg() const noexcept { return prevPitchDeg_; }
+    float overdriveVisual() const noexcept { return overdriveVisual_; }
     float forwardSpeed() const noexcept { return forwardSpeed_; }
     float distanceTraveled() const noexcept { return distanceTraveled_; }
     float prevDistanceTraveled() const noexcept { return prevDistanceTraveled_; }
@@ -73,6 +75,8 @@ private:
     float rollDeg_ = 0.0f;
     float prevRollDeg_ = 0.0f;
     float pitchDeg_ = 0.0f;
+    float prevPitchDeg_ = 0.0f;
+    float overdriveVisual_ = 0.0f;
     float forwardSpeed_ = kBaseSpeed;
     float distanceTraveled_ = 0.0f;
     float prevDistanceTraveled_ = 0.0f;

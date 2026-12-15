@@ -2,7 +2,10 @@
 
 #include <glm/glm.hpp>
 
+#include <array>
 #include <cstdint>
+
+struct AAssetManager;
 
 namespace neon {
 
@@ -13,21 +16,78 @@ struct ParticleEmitParams {
     glm::vec4 color{1.0f};
     float lifetimeSec = 0.4f;
     float size = 0.18f;
+    float drag = 1.5f;
+    float gravity = 0.0f;
 };
 
-/// Stub interface for Phase 3 GPU-instanced additive particle system (512 fixed slots, zero alloc).
+/// 512-slot GPU-instanced additive particle system (sparks, orb bursts, wheel light trails).
+/// Zero heap allocations after init(). Simulation runs cleanly on both desktop tests and Android.
 class ParticleSystem {
 public:
     static constexpr uint32_t kMaxParticles = 512;
 
-    virtual ~ParticleSystem() = default;
+    ParticleSystem() noexcept = default;
+    ~ParticleSystem();
 
-    virtual bool init() = 0;
-    virtual void shutdown() noexcept = 0;
-    virtual void emitBurst(const ParticleEmitParams& baseParams, uint32_t count) noexcept = 0;
-    virtual void step(float dtSec) noexcept = 0;
-    virtual void render(const glm::mat4& viewProj) noexcept = 0;
-    virtual uint32_t activeCount() const noexcept = 0;
+    ParticleSystem(const ParticleSystem&) = delete;
+    ParticleSystem& operator=(const ParticleSystem&) = delete;
+
+    bool init() noexcept;
+    bool initGpu(AAssetManager* assetManager);
+    void shutdown() noexcept;
+    void clear() noexcept;
+
+    void emitBurst(const ParticleEmitParams& baseParams, uint32_t count) noexcept;
+    void emitSparks(const glm::vec3& origin, uint32_t count, const glm::vec4& color) noexcept;
+    void emitOrbBurst(const glm::vec3& origin, const glm::vec4& color, bool isPerfect) noexcept;
+    void emitWheelTrail(const glm::vec3& leftPos,
+                        const glm::vec3& rightPos,
+                        const glm::vec4& color,
+                        float overdriveFactor) noexcept;
+
+    void step(float dtSec, float worldScrollSpeed = 0.0f) noexcept;
+    void render(const glm::mat4& viewProj,
+                const glm::vec3& camRight,
+                const glm::vec3& camUp) noexcept;
+    void render(const glm::mat4& viewProj) noexcept;
+
+    uint32_t activeCount() const noexcept { return activeCount_; }
+
+private:
+    struct ParticleSlot {
+        glm::vec3 pos{0.0f};
+        glm::vec3 vel{0.0f};
+        glm::vec4 color{1.0f};
+        float lifeRemaining = 0.0f;
+        float maxLife = 0.4f;
+        float size = 0.18f;
+        float drag = 1.5f;
+        float gravity = 0.0f;
+        bool active = false;
+    };
+
+    struct alignas(16) ParticleInstanceGpu {
+        glm::vec4 posSize{0.0f};
+        glm::vec4 color{1.0f};
+    };
+
+    ParticleSlot& allocateSlot() noexcept;
+    float nextRand01() noexcept;
+    float nextRandSigned() noexcept;
+
+    std::array<ParticleSlot, kMaxParticles> pool_{};
+    std::array<ParticleInstanceGpu, kMaxParticles> gpuBuffer_{};
+    uint32_t nextCursor_ = 0;
+    uint32_t activeCount_ = 0;
+    uint32_t rngState_ = 0x517CC1B7u;
+
+    uint32_t vao_ = 0;
+    uint32_t quadVbo_ = 0;
+    uint32_t instVbo_ = 0;
+    uint32_t shaderProgram_ = 0;
+    int32_t locRight_ = -1;
+    int32_t locUp_ = -1;
+    bool gpuReady_ = false;
 };
 
 }  // namespace neon

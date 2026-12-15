@@ -1,7 +1,5 @@
 #include "core/Engine.hpp"
 
-#include "gameplay/RaceMode.hpp"
-
 #include <android/configuration.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -11,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace neon {
@@ -41,6 +40,7 @@ Engine::~Engine() {
     audioEngine_.shutdown();
     fftProcessor_.shutdown();
     uiManager_.shutdown();
+    particles_.shutdown();
     renderer_.shutdown();
     bridge_.shutdown();
 }
@@ -63,11 +63,13 @@ void Engine::run(android_app* app) {
     if (!audioEngine_.init()) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag, "AudioEngine Oboe init failed");
     }
-    audioEngine_.setLooping(true);
+    audioEngine_.setLooping(false);
     startAudioWorker();
 
     vehicle_.reset(1);
+    trackGen_.reset();
     camera_.reset();
+    particles_.init();
     clock_.resetTick();
     fpsWindowStartSec_ = clock_.elapsedSec();
 
@@ -85,7 +87,6 @@ void Engine::run(android_app* app) {
                 running_ = false;
                 break;
             }
-            // If we became active mid-poll, switch subsequent polls to non-blocking.
             if (hasWindow_ && isResumed_) {
                 break;
             }
@@ -104,6 +105,7 @@ void Engine::run(android_app* app) {
     audioEngine_.shutdown();
     fftProcessor_.shutdown();
     uiManager_.shutdown();
+    particles_.shutdown();
     renderer_.shutdown();
     bridge_.shutdown();
 }
@@ -115,6 +117,9 @@ void Engine::onAppCmd(android_app* app, int32_t cmd) {
                 hasWindow_ = true;
                 updateWindowMetrics(app);
                 if (renderer_.init(app->window, bridge_.assetManager())) {
+                    if (!particles_.initGpu(bridge_.assetManager())) {
+                        __android_log_print(ANDROID_LOG_WARN, kLogTag, "ParticleSystem GPU init failed");
+                    }
                     uiManager_.init(renderer_.width(), renderer_.height(),
                                     renderer_.densityScale());
                 } else {
@@ -127,6 +132,7 @@ void Engine::onAppCmd(android_app* app, int32_t cmd) {
         case APP_CMD_TERM_WINDOW:
             hasWindow_ = false;
             uiManager_.shutdown();
+            particles_.shutdown();
             renderer_.shutdown();
             break;
 
@@ -147,7 +153,9 @@ void Engine::onAppCmd(android_app* app, int32_t cmd) {
             accumulatorSec_ = 0.0;
             audioEngine_.resumeStream();
             if (!userPaused_.load(std::memory_order_acquire) &&
-                !trackLoading_.load(std::memory_order_acquire)) {
+                !trackLoading_.load(std::memory_order_acquire) &&
+                !raceSession_.state().isFailed &&
+                !raceSession_.state().isFinished) {
                 audioEngine_.play();
             }
             break;
@@ -202,6 +210,7 @@ void Engine::startAudioWorker() {
     }
     workerStop_ = false;
     requestedTrackIdx_ = 0;
+    requestedRaceMode_ = RaceModeId::Standard;
     hasPendingTrackRequest_ = true;
     audioWorkerThread_ = std::thread(&Engine::audioWorkerLoop, this);
 }
@@ -217,7 +226,7 @@ void Engine::stopAudioWorker() noexcept {
     }
 }
 
-void Engine::requestTrackIndex(int32_t index) noexcept {
+void Engine::requestTrackAndMode(int32_t index, RaceModeId mode) noexcept {
     const int32_t wrapped =
         ((index % static_cast<int32_t>(SynthTrackGenerator::kTrackCount)) +
          static_cast<int32_t>(SynthTrackGenerator::kTrackCount)) %
@@ -225,6 +234,7 @@ void Engine::requestTrackIndex(int32_t index) noexcept {
     {
         std::lock_guard<std::mutex> lock(workerMutex_);
         requestedTrackIdx_ = wrapped;
+        requestedRaceMode_ = mode;
         hasPendingTrackRequest_ = true;
         trackLoading_.store(true, std::memory_order_release);
     }
@@ -239,6 +249,7 @@ void Engine::audioWorkerLoop() {
 
     while (true) {
         int32_t targetTrack = -1;
+        RaceModeId targetMode = RaceModeId::Standard;
         {
             std::unique_lock<std::mutex> lock(workerMutex_);
             if (!hasPendingTrackRequest_ && preCacheComplete && !workerStop_) {
@@ -251,6 +262,7 @@ void Engine::audioWorkerLoop() {
             }
             if (hasPendingTrackRequest_) {
                 targetTrack = requestedTrackIdx_;
+                targetMode = requestedRaceMode_;
                 hasPendingTrackRequest_ = false;
             }
         }
@@ -294,11 +306,11 @@ void Engine::audioWorkerLoop() {
                 meta.durationSec = decoded.durationSec;
                 meta.isBuiltIn = true;
 
-                const BeatMap beatMap = beatAnalyzer_.analyzeOrLoadCached(
+                BeatMap beatMap = beatAnalyzer_.analyzeOrLoadCached(
                     decoded.monoSamples.data(),
                     decoded.monoSamples.size(),
                     meta,
-                    RaceModeId::Standard,
+                    targetMode,
                     cacheDir);
 
                 const std::size_t frames = decoded.stereoInterleaved.size() / 2u;
@@ -309,15 +321,24 @@ void Engine::audioWorkerLoop() {
                     activeTrackBpm_.store(beatMap.metadata.bpm, std::memory_order_release);
                     activeBeatCount_.store(beatMap.beats.size(), std::memory_order_release);
                     activeObstacleCount_.store(beatMap.obstacles.size(), std::memory_order_release);
+
+                    {
+                        std::lock_guard<std::mutex> mapLock(pendingMapMutex_);
+                        pendingBeatMap_ = std::move(beatMap);
+                        pendingBeatMapMode_ = targetMode;
+                        hasPendingBeatMap_.store(true, std::memory_order_release);
+                    }
+
                     if (!userPaused_.load(std::memory_order_acquire)) {
                         audioEngine_.play();
                     }
                     __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                                        "Loaded track '%s': %.1f BPM, %zu beats, %zu obstacles",
+                                        "Loaded track '%s' (%s): %.1f BPM, %zu beats, %zu obstacles",
                                         desc.title,
-                                        beatMap.metadata.bpm,
-                                        beatMap.beats.size(),
-                                        beatMap.obstacles.size());
+                                        getRaceModeConfig(targetMode).name,
+                                        desc.bpm,
+                                        activeBeatCount_.load(std::memory_order_relaxed),
+                                        activeObstacleCount_.load(std::memory_order_relaxed));
                 }
             }
             trackLoading_.store(false, std::memory_order_release);
@@ -336,6 +357,57 @@ void Engine::audioWorkerLoop() {
             }
         }
     }
+}
+
+void Engine::restartCurrentRace(bool resetAudioClock) noexcept {
+    raceSession_.start(activeBeatMap_, activeRaceMode_);
+    vehicle_.reset(1);
+    camera_.reset();
+    camera_.setCinematicMode(activeRaceMode_ == RaceModeId::Cinematic);
+    trackGen_.reset();
+    trackGen_.setBpm(activeBeatMap_.metadata.bpm);
+    particles_.clear();
+    sectionCursor_ = 0;
+    trailEmitAccumSec_ = 0.0f;
+    postTrackTimerSec_ = 0.0;
+
+    if (resetAudioClock) {
+        userPaused_.store(false, std::memory_order_release);
+        audioEngine_.seekSec(0.0);
+        audioEngine_.play();
+    }
+}
+
+SectionType Engine::sampleSectionAt(double timeSec) noexcept {
+    const auto& secs = activeBeatMap_.sections;
+    if (secs.empty()) {
+        return SectionType::Build;
+    }
+    if (sectionCursor_ >= secs.size()) {
+        sectionCursor_ = secs.size() - 1u;
+    }
+    while (sectionCursor_ > 0u && timeSec < secs[sectionCursor_].startSec) {
+        --sectionCursor_;
+    }
+    while (sectionCursor_ + 1u < secs.size() && timeSec > secs[sectionCursor_].endSec) {
+        ++sectionCursor_;
+    }
+    return secs[sectionCursor_].type;
+}
+
+float Engine::sampleBeatMapEnergyAt(double timeSec) const noexcept {
+    const auto& curve = activeBeatMap_.energyCurve;
+    if (curve.empty() || activeBeatMap_.energyCurveStepSec <= 0.0f) {
+        return 0.35f;
+    }
+    const double idxF = std::clamp(
+        timeSec / static_cast<double>(activeBeatMap_.energyCurveStepSec),
+        0.0,
+        static_cast<double>(curve.size() - 1u));
+    const auto i0 = static_cast<std::size_t>(idxF);
+    const std::size_t i1 = std::min(i0 + 1u, curve.size() - 1u);
+    const float frac = static_cast<float>(idxF - static_cast<double>(i0));
+    return curve[i0] * (1.0f - frac) + curve[i1] * frac;
 }
 
 void Engine::updateLiveSpectrum(float dtSec) noexcept {
@@ -391,44 +463,162 @@ void Engine::tickAndRender(android_app* app) {
     audioEngine_.maintainStream();
     updateLiveSpectrum(static_cast<float>(dtSec));
 
-    // Poll GameActivity input buffers once per rendered frame
-    const InputActions actions = input_.poll(app, &uiManager_);
-    if (actions.resetPressed) {
-        vehicle_.reset(1);
-        camera_.reset();
-        audioEngine_.triggerSfx(SfxType::OverdriveActivate);
-    }
-    bool laneChanged = false;
-    if (actions.directLane >= 0) {
-        laneChanged = vehicle_.setTargetLane(actions.directLane);
-    } else if (actions.laneDelta != 0) {
-        laneChanged = vehicle_.shiftLane(actions.laneDelta);
-    }
-    if (laneChanged) {
-        bridge_.triggerHapticFeedback(48);
-        audioEngine_.triggerSfx(SfxType::LaneSwitch);
+    if (hasPendingBeatMap_.exchange(false, std::memory_order_acq_rel)) {
+        {
+            std::lock_guard<std::mutex> mapLock(pendingMapMutex_);
+            activeBeatMap_ = std::move(pendingBeatMap_);
+            activeRaceMode_ = pendingBeatMapMode_;
+        }
+        restartCurrentRace(false);
     }
 
-    // Fixed-step 120 Hz physics simulation
+    const bool loadingNow = trackLoading_.load(std::memory_order_acquire);
+    const bool userPausedNow = userPaused_.load(std::memory_order_acquire);
+    const RaceModeConfig modeCfg = getRaceModeConfig(activeRaceMode_);
+
+    // Poll GameActivity input buffers once per rendered frame
+    const InputActions actions = input_.poll(app, &uiManager_);
+    if (actions.resetPressed && !loadingNow) {
+        restartCurrentRace(true);
+    }
+    const bool raceActive = !loadingNow && !userPausedNow &&
+                            !raceSession_.state().isFailed &&
+                            !raceSession_.state().isFinished;
+    if (raceActive && !modeCfg.isAutopilot) {
+        bool laneChanged = false;
+        if (actions.directLane >= 0) {
+            laneChanged = vehicle_.setTargetLane(actions.directLane);
+        } else if (actions.laneDelta != 0) {
+            laneChanged = vehicle_.shiftLane(actions.laneDelta);
+        }
+        if (laneChanged) {
+            bridge_.triggerHapticFeedback(48);
+            audioEngine_.triggerSfx(SfxType::LaneSwitch);
+        }
+    }
+
+    if (audioEngine_.isTrackFinished() && !loadingNow &&
+        !raceSession_.state().isFailed && !raceSession_.state().isFinished) {
+        postTrackTimerSec_ += dtSec;
+    }
+
+    const double rawAudioTime = clock_.syncedAudioTime(audioEngine_.getPlaybackTimeSec());
+    const double raceAudioTime =
+        audioEngine_.isTrackFinished()
+            ? (activeBeatMap_.metadata.durationSec + postTrackTimerSec_)
+            : rawAudioTime;
+
+    // Fixed-step 120 Hz physics, beat sync, track curve, particles, and camera simulation
     const double simStartSec = clock_.elapsedSec();
-    const RaceModeConfig mode = getRaceModeConfig(RaceModeId::Standard);
+    const SectionType currentSection = sampleSectionAt(raceAudioTime);
+    const float mapEnergy = sampleBeatMapEnergyAt(raceAudioTime);
+    const float combinedEnergy = audioEngine_.isPlaying()
+                                     ? (0.55f * mapEnergy + 0.45f * liveSmoothEnergy_)
+                                     : 0.20f;
+
     int32_t substeps = 0;
     while (accumulatorSec_ >= static_cast<double>(kFixedDt) && substeps < kMaxSubstepsPerFrame) {
-        vehicle_.step(kFixedDt, mode.speedMultiplier, liveSmoothEnergy_, 0.0f);
-        camera_.step(kFixedDt, vehicle_.positionX(), vehicle_.rollDeg(), 62.0f);
+        if (raceActive) {
+            trackGen_.update(raceAudioTime, kFixedDt, combinedEnergy, currentSection);
+
+            if (modeCfg.isAutopilot) {
+                vehicle_.setTargetLane(raceSession_.autopilotTargetLane());
+            }
+
+            const float overdriveFactor = raceSession_.state().overdriveFactor;
+            vehicle_.step(kFixedDt,
+                          modeCfg.speedMultiplier,
+                          trackGen_.curveState().smoothEnergy,
+                          overdriveFactor);
+
+            raceSession_.step(raceAudioTime, kFixedDt, vehicle_.targetLane());
+
+            // Continuous twin wheel light trails streaming behind rear tires
+            trailEmitAccumSec_ += kFixedDt;
+            if (trailEmitAccumSec_ >= 0.018f) {
+                trailEmitAccumSec_ -= 0.018f;
+                const float carX = vehicle_.positionX();
+                const glm::vec3 leftRear(carX - 0.94f, 0.14f, 1.45f);
+                const glm::vec3 rightRear(carX + 0.94f, 0.14f, 1.45f);
+                const glm::vec4 trailCol(0.0f, 0.941f, 1.0f, 1.0f);
+                particles_.emitWheelTrail(leftRear, rightRear, trailCol, overdriveFactor);
+            }
+
+            particles_.step(kFixedDt, vehicle_.forwardSpeed());
+
+            const float targetFov = Camera::computeTargetFov(
+                trackGen_.curveState().smoothEnergy, overdriveFactor, modeCfg.speedMultiplier);
+            camera_.step(kFixedDt, vehicle_.positionX(), vehicle_.rollDeg(), targetFov);
+        } else {
+            // Keep transient post-hit / pause / loading particle & camera shake decay smooth
+            particles_.step(kFixedDt, 0.0f);
+            raceSession_.step(raceAudioTime, kFixedDt, vehicle_.targetLane());
+            camera_.step(kFixedDt, vehicle_.positionX(), vehicle_.rollDeg(), Camera::kBaseFovDeg);
+        }
+
         accumulatorSec_ -= static_cast<double>(kFixedDt);
         ++substeps;
     }
+
+    // Dispatch accumulated audio/haptic/particle events from fixed substeps
+    const RaceFrameEvents events = raceSession_.consumeEvents();
+    if (events.perfectCount > 0u) {
+        audioEngine_.triggerSfx(SfxType::OrbPerfect);
+        bridge_.triggerHapticFeedback(18);
+    } else if (events.goodCount > 0u) {
+        audioEngine_.triggerSfx(SfxType::OrbGood);
+    }
+
+    for (uint32_t i = 0; i < events.orbBurstCount; ++i) {
+        const OrbBurstInfo& b = events.orbBursts[i];
+        const glm::vec3 pos(VehicleController::laneToX(b.lane), 0.72f, -0.75f);
+        const glm::vec4 col = (b.strength == BeatStrength::Drop)
+                                  ? glm::vec4(1.0f, 0.85f, 0.15f, 1.0f)
+                                  : ((b.strength == BeatStrength::Strong)
+                                         ? glm::vec4(1.0f, 0.08f, 0.56f, 1.0f)
+                                         : glm::vec4(0.0f, 0.941f, 1.0f, 1.0f));
+        particles_.emitOrbBurst(pos, col, b.isPerfect);
+    }
+
+    if (events.overdriveActivated) {
+        audioEngine_.triggerSfx(SfxType::OverdriveActivate);
+        bridge_.triggerHapticFeedback(90);
+        particles_.emitOrbBurst(glm::vec3(vehicle_.positionX(), 0.65f, 0.0f),
+                                glm::vec4(1.0f, 0.88f, 0.22f, 1.2f),
+                                true);
+    }
+
+    if (events.obstacleCollided) {
+        audioEngine_.triggerSfx(SfxType::Crash);
+        camera_.triggerShake(0.42f, 0.22f);
+        bridge_.triggerHapticFeedback(145);
+        particles_.emitSparks(glm::vec3(vehicle_.positionX(), 0.55f, -0.55f),
+                              RaceSession::kCrashSparkCount,
+                              glm::vec4(1.0f, 0.24f, 0.06f, 1.0f));
+    }
+
+    if (events.raceFailed || events.raceCompleted) {
+        audioEngine_.pause();
+    }
+
     const float alpha = static_cast<float>(accumulatorSec_ / static_cast<double>(kFixedDt));
     const double simEndSec = clock_.elapsedSec();
 
-    // Render curved glowing road + Vector-84 + ImGui FPS/control & Phase 2 audio overlay
+    // Render MRT HDR Scene + Bloom + ACES Composite + ImGui HUD
     const double renderStartSec = simEndSec;
     const float elapsedTimeSec = static_cast<float>(frameStartSec);
 
     renderer_.setAudioReactivePulse(liveBassPulse_, audioEngine_.isPlaying());
     renderer_.beginFrame();
-    renderer_.renderScene(vehicle_, camera_, alpha, elapsedTimeSec);
+    renderer_.renderScene(vehicle_,
+                          camera_,
+                          trackGen_.curveState(),
+                          raceSession_,
+                          particles_,
+                          raceAudioTime,
+                          alpha,
+                          elapsedTimeSec,
+                          GraphicsTier::High);
 
     const int32_t currIdx = activeTrackIdx_.load(std::memory_order_acquire);
     const SynthTrackDescriptor currDesc = synthGen_.getDescriptor(
@@ -438,41 +628,66 @@ void Engine::tickAndRender(android_app* app) {
     audioState.trackTitle = currDesc.title;
     audioState.musicalKey = currDesc.musicalKey;
     audioState.detectedBpm = activeTrackBpm_.load(std::memory_order_acquire);
-    audioState.playbackTimeSec = clock_.syncedAudioTime(audioEngine_.getPlaybackTimeSec());
+    audioState.playbackTimeSec = rawAudioTime;
     audioState.durationSec = audioEngine_.getTrackDurationSec();
     audioState.beatCount = activeBeatCount_.load(std::memory_order_acquire);
     audioState.obstacleCount = activeObstacleCount_.load(std::memory_order_acquire);
     audioState.isPlaying = audioEngine_.isPlaying();
-    audioState.isLoading = trackLoading_.load(std::memory_order_acquire);
+    audioState.isLoading = loadingNow;
     audioState.spectrum = &liveSpectrum_;
 
+    RaceHudState hudState;
+    hudState.score = &raceSession_.state();
+    hudState.mode = activeRaceMode_;
+    hudState.trackTitle = currDesc.title;
+    hudState.isLoading = loadingNow;
+
     AudioOverlayActions audioActions{};
+    RaceHudActions hudActions{};
     uiManager_.beginFrame(static_cast<float>(dtSec));
     uiManager_.renderPhase1Overlay(timingStats_, vehicle_, input_);
     uiManager_.renderPhase2AudioOverlay(audioState, audioActions);
+    uiManager_.renderPhase3RaceHud(hudState, hudActions);
     uiManager_.endFrame();
 
-    if (audioActions.trackStepDelta != 0) {
-        requestTrackIndex(currIdx + audioActions.trackStepDelta);
+    if (hudActions.modeChangeRequested) {
+        userPaused_.store(false, std::memory_order_release);
+        requestTrackAndMode(currIdx, hudActions.requestedMode);
+    } else if (hudActions.nextTrackRequested || audioActions.trackStepDelta != 0) {
+        const int32_t delta = hudActions.nextTrackRequested ? +1 : audioActions.trackStepDelta;
+        userPaused_.store(false, std::memory_order_release);
+        requestTrackAndMode(currIdx + delta, activeRaceMode_);
+    } else if (hudActions.restartRequested) {
+        restartCurrentRace(true);
     }
+
     if (audioActions.togglePlayPause) {
         if (audioEngine_.isPlaying()) {
             userPaused_.store(true, std::memory_order_release);
             audioEngine_.pause();
-        } else {
+        } else if (!raceSession_.state().isFailed && !raceSession_.state().isFinished) {
             userPaused_.store(false, std::memory_order_release);
             audioEngine_.play();
         }
     }
     if (audioActions.seekRequested) {
         audioEngine_.seekSec(audioActions.seekTargetSec);
+        raceSession_.syncAfterSeek(clock_.syncedAudioTime(audioEngine_.getPlaybackTimeSec()));
+        postTrackTimerSec_ = 0.0;
     }
     if (audioActions.triggerOrbSfx) {
         audioEngine_.triggerSfx(SfxType::OrbPerfect);
+        particles_.emitOrbBurst(glm::vec3(vehicle_.positionX(), 0.72f, -0.75f),
+                                glm::vec4(0.0f, 0.941f, 1.0f, 1.0f),
+                                true);
     }
     if (audioActions.triggerCrashSfx) {
         audioEngine_.triggerSfx(SfxType::Crash);
-        bridge_.triggerHapticFeedback(140);
+        camera_.triggerShake(0.42f, 0.22f);
+        bridge_.triggerHapticFeedback(145);
+        particles_.emitSparks(glm::vec3(vehicle_.positionX(), 0.55f, -0.55f),
+                              RaceSession::kCrashSparkCount,
+                              glm::vec4(1.0f, 0.24f, 0.06f, 1.0f));
     }
 
     renderer_.endFrame();

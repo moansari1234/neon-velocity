@@ -329,6 +329,205 @@ void UIManager::renderPhase2AudioOverlay(const AudioOverlayState& audioState,
     ImGui::End();
 }
 
+void UIManager::renderPhase3RaceHud(const RaceHudState& hudState,
+                                    RaceHudActions& outActions) noexcept {
+    outActions = RaceHudActions{};
+    if (!initialized_ || !hudState.score) {
+        return;
+    }
+
+    const RaceScoreState& s = *hudState.score;
+    const RaceModeConfig modeCfg = getRaceModeConfig(hudState.mode);
+    const float pad = 14.0f * std::clamp(densityScale_ * 0.5f, 0.8f, 1.6f);
+    const float buttonH = 34.0f * std::clamp(densityScale_ * 0.55f, 0.85f, 1.45f);
+
+    constexpr ImGuiWindowFlags kHudFlags = ImGuiWindowFlags_NoDecoration |
+                                           ImGuiWindowFlags_AlwaysAutoResize |
+                                           ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoFocusOnAppearing |
+                                           ImGuiWindowFlags_NoNav |
+                                           ImGuiWindowFlags_NoMove;
+
+    // Top-Center: Song Progress + Shield Energy Bar + Mode Selector
+    ImGui::SetNextWindowPos(ImVec2(static_cast<float>(widthPx_) * 0.5f, pad),
+                            ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    if (ImGui::Begin("##Phase3TopCenter", nullptr, kHudFlags)) {
+        const float barW = std::min(340.0f * std::clamp(densityScale_ * 0.55f, 0.9f, 1.45f),
+                                    static_cast<float>(widthPx_) * 0.34f);
+
+        const float progress = (s.trackDurationSec > 0.0)
+                                   ? std::clamp(static_cast<float>(s.elapsedSec / s.trackDurationSec), 0.0f, 1.0f)
+                                   : 0.0f;
+
+        char scoreLine[96];
+        if (s.isOverdrive) {
+            std::snprintf(scoreLine, sizeof(scoreLine), "SCORE %llu  |  %ux OVERDRIVE (%u STREAK)",
+                          static_cast<unsigned long long>(s.score),
+                          s.multiplier,
+                          s.combo);
+            ImGui::TextColored(ImVec4(1.0f, 0.88f, 0.22f, 1.0f), "%s", scoreLine);
+        } else {
+            std::snprintf(scoreLine, sizeof(scoreLine), "SCORE %llu  |  x%u  |  %u STREAK",
+                          static_cast<unsigned long long>(s.score),
+                          s.multiplier,
+                          s.combo);
+            ImGui::TextColored(ImVec4(0.0f, 0.941f, 1.0f, 1.0f), "%s", scoreLine);
+        }
+
+        // Song progress bar
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.0f, 0.941f, 1.0f, 0.92f));
+        ImGui::ProgressBar(progress, ImVec2(barW, 7.0f * std::clamp(densityScale_ * 0.5f, 0.9f, 1.4f)), "");
+        ImGui::PopStyleColor();
+
+        // Shield energy bar (mode-aware)
+        if (modeCfg.id == RaceModeId::Standard) {
+            char shieldTxt[48];
+            std::snprintf(shieldTxt, sizeof(shieldTxt), "SHIELD %.0f%%", s.shieldEnergy * 100.0f);
+            const ImVec4 shieldCol = (s.shieldEnergy > 0.3f)
+                                         ? ImVec4(0.15f, 0.95f, 0.58f, 0.95f)
+                                         : ImVec4(1.0f, 0.22f, 0.16f, 0.95f);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, shieldCol);
+            ImGui::ProgressBar(s.shieldEnergy,
+                               ImVec2(barW, 13.0f * std::clamp(densityScale_ * 0.5f, 0.9f, 1.4f)),
+                               shieldTxt);
+            ImGui::PopStyleColor();
+        } else if (modeCfg.id == RaceModeId::Hardcore) {
+            char hcTxt[64];
+            float fill = s.shieldEnergy;
+            if (s.shieldEnergy >= 0.5f) {
+                std::snprintf(hcTxt, sizeof(hcTxt), "1-HIT SHIELD READY");
+            } else {
+                fill = (s.hardcoreRechargeTarget > 0)
+                           ? static_cast<float>(s.hardcoreCleanBeats) /
+                                 static_cast<float>(s.hardcoreRechargeTarget)
+                           : 0.0f;
+                std::snprintf(hcTxt, sizeof(hcTxt), "SHIELD BROKEN  %u / %u BEATS",
+                              s.hardcoreCleanBeats, s.hardcoreRechargeTarget);
+            }
+            const ImVec4 hcCol = (s.shieldEnergy >= 0.5f)
+                                     ? ImVec4(1.0f, 0.62f, 0.10f, 0.95f)
+                                     : ImVec4(1.0f, 0.16f, 0.18f, 0.95f);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, hcCol);
+            ImGui::ProgressBar(std::clamp(fill, 0.0f, 1.0f),
+                               ImVec2(barW, 13.0f * std::clamp(densityScale_ * 0.5f, 0.9f, 1.4f)),
+                               hcTxt);
+            ImGui::PopStyleColor();
+        } else if (modeCfg.id == RaceModeId::Zen) {
+            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.85f, 0.95f), "ZEN MODE  |  NO FAIL CRUISE");
+        } else {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 1.0f, 0.95f), "CINEMATIC AUTO-PILOT");
+        }
+
+        // 4-Way Race Mode Selector Pills
+        auto modeButton = [&](const char* label, RaceModeId m) {
+            const bool selected = (hudState.mode == m);
+            if (selected) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 0.0f, 0.498f, 0.92f));
+            }
+            if (ImGui::Button(label, ImVec2(0.0f, buttonH))) {
+                if (!selected) {
+                    outActions.modeChangeRequested = true;
+                    outActions.requestedMode = m;
+                }
+            }
+            if (selected) {
+                ImGui::PopStyleColor();
+            }
+        };
+
+        modeButton("STD", RaceModeId::Standard);
+        ImGui::SameLine();
+        modeButton("ZEN", RaceModeId::Zen);
+        ImGui::SameLine();
+        modeButton("HC", RaceModeId::Hardcore);
+        ImGui::SameLine();
+        modeButton("CIN", RaceModeId::Cinematic);
+        ImGui::SameLine();
+        if (ImGui::Button("RESTART", ImVec2(0.0f, buttonH))) {
+            outActions.restartRequested = true;
+        }
+
+        recordCurrentWindowRect(2);
+    }
+    ImGui::End();
+
+    // Center-Lower Transient Hit Judgment Callout (non-interactive)
+    if (s.judgmentTimerSec > 0.0f && s.latestJudgment != HitJudgment::None &&
+        !s.isFailed && !s.isFinished && !modeCfg.isMinimalHud) {
+        ImGui::SetNextWindowPos(
+            ImVec2(static_cast<float>(widthPx_) * 0.5f, static_cast<float>(heightPx_) * 0.72f),
+            ImGuiCond_Always,
+            ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##HitCallout", nullptr,
+                         kHudFlags | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground)) {
+            const char* label = "PERFECT";
+            ImVec4 col(0.0f, 1.0f, 0.92f, 1.0f);
+            if (s.latestJudgment == HitJudgment::Good) {
+                label = "GOOD";
+                col = ImVec4(1.0f, 0.85f, 0.22f, 1.0f);
+            } else if (s.latestJudgment == HitJudgment::Miss) {
+                label = "MISS";
+                col = ImVec4(1.0f, 0.25f, 0.35f, 1.0f);
+            }
+            if (s.isOverdrive && s.latestJudgment == HitJudgment::Perfect) {
+                label = "OVERDRIVE PERFECT!";
+                col = ImVec4(1.0f, 0.90f, 0.25f, 1.0f);
+            }
+            col.w = std::clamp(s.judgmentTimerSec * 2.2f, 0.0f, 1.0f);
+            ImGui::TextColored(col, "%s", label);
+        }
+        ImGui::End();
+    }
+
+    // Race End / DNF Banner (Interactive Retry / Next Track)
+    if (s.isFailed || s.isFinished) {
+        ImGui::SetNextWindowPos(
+            ImVec2(static_cast<float>(widthPx_) * 0.5f, static_cast<float>(heightPx_) * 0.50f),
+            ImGuiCond_Always,
+            ImVec2(0.5f, 0.5f));
+        if (ImGui::Begin("##RaceEndBanner", nullptr, kHudFlags)) {
+            if (s.isFailed) {
+                ImGui::TextColored(ImVec4(1.0f, 0.22f, 0.25f, 1.0f),
+                                   "SHIELD DEPLETED  —  DNF (%s)", modeCfg.name);
+            } else {
+                ImGui::TextColored(ImVec4(0.0f, 0.98f, 0.72f, 1.0f),
+                                   "RACE COMPLETE  —  %s (%s)",
+                                   hudState.trackTitle ? hudState.trackTitle : "Track",
+                                   modeCfg.name);
+            }
+
+            const float accPct = (s.totalOrbsSeen > 0)
+                                     ? (100.0f * (static_cast<float>(s.perfectCount) +
+                                                  0.6f * static_cast<float>(s.goodCount)) /
+                                        static_cast<float>(s.totalOrbsSeen))
+                                     : 0.0f;
+            char statsBuf[128];
+            std::snprintf(statsBuf, sizeof(statsBuf),
+                          "Score: %llu  |  Acc: %.1f%%  |  Max Combo: %u  |  P:%u G:%u M:%u",
+                          static_cast<unsigned long long>(s.score),
+                          accPct,
+                          s.maxCombo,
+                          s.perfectCount,
+                          s.goodCount,
+                          s.missCount);
+            ImGui::Text("%s", statsBuf);
+
+            if (ImGui::Button("PLAY AGAIN", ImVec2(0.0f, buttonH * 1.15f))) {
+                outActions.restartRequested = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("NEXT TRACK", ImVec2(0.0f, buttonH * 1.15f))) {
+                outActions.nextTrackRequested = true;
+            }
+
+            recordCurrentWindowRect(3);
+        }
+        ImGui::End();
+    }
+}
+
 void UIManager::endFrame() noexcept {
     if (!initialized_) {
         return;

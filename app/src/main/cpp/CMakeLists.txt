@@ -67,9 +67,12 @@ add_library(neonvelocity_core STATIC
     audio/FFTProcessor.cpp
     audio/OfflineBeatAnalyzer.cpp
     audio/SynthTrackGenerator.cpp
+    gameplay/RaceSession.cpp
+    gameplay/TrackGenerator.cpp
     gameplay/VehicleController.cpp
-    render/ProceduralMeshBuilder.cpp
     render/Camera.cpp
+    render/ParticleSystem.cpp
+    render/ProceduralMeshBuilder.cpp
 )
 
 target_include_directories(neonvelocity_core
@@ -141,6 +144,7 @@ if(ANDROID)
         core/InputManager.cpp
         jni/AndroidBridge.cpp
         render/Mesh.cpp
+        render/PostProcess.cpp
         render/Shader.cpp
         render/Renderer.cpp
         ui/UIManager.cpp

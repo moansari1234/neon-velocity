@@ -9,9 +9,13 @@
 #include "core/GameState.hpp"
 #include "core/InputManager.hpp"
 #include "core/Time.hpp"
+#include "gameplay/RaceMode.hpp"
+#include "gameplay/RaceSession.hpp"
+#include "gameplay/TrackGenerator.hpp"
 #include "gameplay/VehicleController.hpp"
 #include "jni/AndroidBridge.hpp"
 #include "render/Camera.hpp"
+#include "render/ParticleSystem.hpp"
 #include "render/Renderer.hpp"
 #include "ui/UIManager.hpp"
 
@@ -51,15 +55,21 @@ private:
 
     void startAudioWorker();
     void stopAudioWorker() noexcept;
-    void requestTrackIndex(int32_t index) noexcept;
+    void requestTrackAndMode(int32_t index, RaceModeId mode) noexcept;
     void audioWorkerLoop();
     void updateLiveSpectrum(float dtSec) noexcept;
+    void restartCurrentRace(bool resetAudioClock) noexcept;
+    SectionType sampleSectionAt(double timeSec) noexcept;
+    float sampleBeatMapEnergyAt(double timeSec) const noexcept;
 
     AndroidBridge bridge_;
     Clock clock_;
     InputManager input_;
     VehicleController vehicle_;
+    TrackGenerator trackGen_;
+    RaceSession raceSession_;
     Camera camera_;
+    ParticleSystem particles_;
     Renderer renderer_;
     UIManager uiManager_;
 
@@ -68,6 +78,17 @@ private:
     SynthTrackGenerator synthGen_;
     FFTProcessor fftProcessor_;
     OfflineBeatAnalyzer beatAnalyzer_;
+
+    BeatMap activeBeatMap_;
+    RaceModeId activeRaceMode_ = RaceModeId::Standard;
+    std::size_t sectionCursor_ = 0;
+    float trailEmitAccumSec_ = 0.0f;
+    double postTrackTimerSec_ = 0.0;
+
+    std::mutex pendingMapMutex_;
+    BeatMap pendingBeatMap_;
+    RaceModeId pendingBeatMapMode_ = RaceModeId::Standard;
+    std::atomic<bool> hasPendingBeatMap_{false};
 
     std::array<float, FFTConstants::kWindowSize> liveFftWindow_{};
     std::array<float, 512> livePopScratch_{};
@@ -81,6 +102,7 @@ private:
     bool workerStop_ = false;
     bool hasPendingTrackRequest_ = false;
     int32_t requestedTrackIdx_ = 0;
+    RaceModeId requestedRaceMode_ = RaceModeId::Standard;
 
     std::atomic<int32_t> activeTrackIdx_{0};
     std::atomic<bool> trackLoading_{true};

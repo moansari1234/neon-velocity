@@ -12,6 +12,18 @@ enum class RaceModeId : uint8_t {
     Cinematic
 };
 
+inline constexpr std::size_t kRaceModeCount = 4;
+
+constexpr RaceModeId raceModeFromIndex(std::size_t index) noexcept {
+    constexpr RaceModeId kModes[kRaceModeCount] = {
+        RaceModeId::Standard,
+        RaceModeId::Zen,
+        RaceModeId::Hardcore,
+        RaceModeId::Cinematic,
+    };
+    return kModes[index % kRaceModeCount];
+}
+
 /// Immutable configuration rules and multipliers for a RaceMode.
 struct RaceModeConfig {
     RaceModeId id = RaceModeId::Standard;

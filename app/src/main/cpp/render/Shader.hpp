@@ -43,6 +43,7 @@ public:
     GLint uniformLocation(const char* name) const noexcept;
     bool isValid() const noexcept { return program_ != 0; }
     GLuint id() const noexcept { return program_; }
+    GLuint release() noexcept;
 
 private:
     static GLuint compileStage(GLenum type, const char* source, const char* label);

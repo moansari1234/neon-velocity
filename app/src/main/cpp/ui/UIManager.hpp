@@ -3,6 +3,8 @@
 #include "audio/FFTProcessor.hpp"
 #include "audio/SynthTrackGenerator.hpp"
 #include "core/GameState.hpp"
+#include "gameplay/RaceMode.hpp"
+#include "gameplay/RaceSession.hpp"
 
 #include <array>
 #include <cstdint>
@@ -49,6 +51,22 @@ struct AudioOverlayActions {
     bool triggerCrashSfx = false;
 };
 
+/// Live Phase 3 gameplay HUD state.
+struct RaceHudState {
+    const RaceScoreState* score = nullptr;
+    RaceModeId mode = RaceModeId::Standard;
+    const char* trackTitle = "";
+    bool isLoading = true;
+};
+
+/// One-frame actions emitted by Phase 3 Race HUD.
+struct RaceHudActions {
+    bool modeChangeRequested = false;
+    RaceModeId requestedMode = RaceModeId::Standard;
+    bool restartRequested = false;
+    bool nextTrackRequested = false;
+};
+
 /// Dear ImGui synthwave overlay & screen router (OpenGL ES 3.0 backend).
 class UIManager {
 public:
@@ -71,6 +89,8 @@ public:
                              InputManager& input) noexcept;
     void renderPhase2AudioOverlay(const AudioOverlayState& audioState,
                                   AudioOverlayActions& outActions) noexcept;
+    void renderPhase3RaceHud(const RaceHudState& hudState,
+                             RaceHudActions& outActions) noexcept;
     void endFrame() noexcept;
 
     bool isInitialized() const noexcept { return initialized_; }
@@ -83,7 +103,7 @@ private:
     int32_t widthPx_ = 1280;
     int32_t heightPx_ = 720;
     float densityScale_ = 2.0f;
-    std::array<UiRect, 4> interactiveRects_{};
+    std::array<UiRect, 6> interactiveRects_{};
 };
 
 }  // namespace neon

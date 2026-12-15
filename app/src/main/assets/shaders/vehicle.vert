@@ -13,6 +13,7 @@ layout(std140) uniform SceneUniforms {
     vec4 uPrimaryColor;
     vec4 uSecondaryColor;
     vec4 uCameraPos;
+    vec4 uEffectParams;
 };
 
 uniform mat4 uModel;

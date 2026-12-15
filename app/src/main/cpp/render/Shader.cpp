@@ -198,4 +198,13 @@ GLint Shader::uniformLocation(const char* name) const noexcept {
     return glGetUniformLocation(program_, name);
 }
 
+GLuint Shader::release() noexcept {
+    const GLuint id = program_;
+    program_ = 0;
+    locModel_ = -1;
+    locBodyColor_ = -1;
+    locTrimColor_ = -1;
+    return id;
+}
+
 }  // namespace neon

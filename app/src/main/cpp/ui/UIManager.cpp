@@ -7,12 +7,27 @@
 #include <imgui_impl_opengl3.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace neon {
 
 namespace {
 constexpr const char* kLaneNames[3] = {"LEFT", "CENTER", "RIGHT"};
+
+const char* findRenderedTextEnd(const char* text) noexcept {
+    if (!text) {
+        return nullptr;
+    }
+    const char* p = text;
+    while (*p != '\0') {
+        if (p[0] == '#' && p[1] == '#') {
+            return p;
+        }
+        ++p;
+    }
+    return p;
+}
 }  // namespace
 
 UIManager::~UIManager() {
@@ -44,12 +59,17 @@ bool UIManager::init(int32_t widthPx, int32_t heightPx, float densityScale) {
 void UIManager::setViewport(int32_t widthPx, int32_t heightPx, float densityScale) noexcept {
     widthPx_ = std::max(1, widthPx);
     heightPx_ = std::max(1, heightPx);
-    densityScale_ = std::max(0.75f, densityScale);
+    const float clampedDensity = std::clamp(densityScale, 0.75f, 4.0f);
+    const bool densityChanged = std::fabs(clampedDensity - densityScale_) > 0.01f;
+    densityScale_ = clampedDensity;
 
     if (ImGui::GetCurrentContext() != nullptr) {
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(static_cast<float>(widthPx_), static_cast<float>(heightPx_));
         io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+        if (densityChanged && initialized_) {
+            applySynthwaveTheme(densityScale_);
+        }
     }
 }
 
@@ -59,6 +79,8 @@ void UIManager::shutdown() noexcept {
         ImGui::DestroyContext();
         initialized_ = false;
     }
+    hasEnteredInitialScreen_ = false;
+    activeScreenId_ = ScreenId::Title;
     for (auto& rect : interactiveRects_) {
         rect.active = false;
     }
@@ -88,27 +110,45 @@ void UIManager::applySynthwaveTheme(float densityScale) noexcept {
     ImGuiStyle& style = ImGui::GetStyle();
     style = ImGuiStyle{};
 
-    style.WindowRounding = 6.0f;
-    style.FrameRounding = 4.0f;
-    style.GrabRounding = 4.0f;
+    style.WindowRounding = 0.0f;
+    style.ChildRounding = 2.0f;
+    style.FrameRounding = 2.0f;
+    style.GrabRounding = 2.0f;
+    style.PopupRounding = 2.0f;
+    style.ScrollbarRounding = 2.0f;
     style.WindowBorderSize = 1.5f;
     style.FrameBorderSize = 1.0f;
     style.WindowPadding = ImVec2(12.0f, 10.0f);
     style.FramePadding = ImVec2(10.0f, 7.0f);
     style.ItemSpacing = ImVec2(8.0f, 6.0f);
+    style.ScrollbarSize = 14.0f;
 
-    const float scale = std::clamp(densityScale * 0.72f, 1.0f, 2.2f);
+    const float scale = std::clamp(densityScale * 0.72f, 1.0f, 2.5f);
     style.ScaleAllSizes(scale);
 
     ImVec4* colors = style.Colors;
-    colors[ImGuiCol_WindowBg] = ImVec4(0.039f, 0.043f, 0.094f, 0.80f);      // #0A0B18CC
-    colors[ImGuiCol_Border] = ImVec4(0.00f, 0.941f, 1.00f, 0.78f);         // Electric Cyan
+    colors[ImGuiCol_WindowBg] = ImVec4(0.039f, 0.043f, 0.094f, 0.80f);       // #0A0B18CC
+    colors[ImGuiCol_ChildBg] = ImVec4(0.047f, 0.055f, 0.125f, 0.55f);
+    colors[ImGuiCol_PopupBg] = ImVec4(0.039f, 0.043f, 0.094f, 0.94f);
+    colors[ImGuiCol_Border] = ImVec4(0.00f, 0.941f, 1.00f, 0.78f);          // Electric Cyan
     colors[ImGuiCol_Text] = ImVec4(0.95f, 0.97f, 1.00f, 1.00f);
+    colors[ImGuiCol_TextDisabled] = ImVec4(0.55f, 0.60f, 0.72f, 0.70f);
+    colors[ImGuiCol_FrameBg] = ImVec4(0.08f, 0.09f, 0.20f, 0.88f);
+    colors[ImGuiCol_FrameBgHovered] = ImVec4(0.14f, 0.16f, 0.34f, 0.94f);
+    colors[ImGuiCol_FrameBgActive] = ImVec4(0.22f, 0.10f, 0.34f, 0.96f);
     colors[ImGuiCol_Button] = ImVec4(0.14f, 0.07f, 0.24f, 0.90f);
-    colors[ImGuiCol_ButtonHovered] = ImVec4(1.00f, 0.00f, 0.498f, 0.85f);  // Hot Magenta
+    colors[ImGuiCol_ButtonHovered] = ImVec4(1.00f, 0.00f, 0.498f, 0.85f);   // Hot Magenta
     colors[ImGuiCol_ButtonActive] = ImVec4(0.00f, 0.941f, 1.00f, 0.85f);
+    colors[ImGuiCol_SliderGrab] = ImVec4(0.00f, 0.941f, 1.00f, 0.95f);
+    colors[ImGuiCol_SliderGrabActive] = ImVec4(1.00f, 0.00f, 0.498f, 1.00f);
+    colors[ImGuiCol_CheckMark] = ImVec4(0.00f, 0.941f, 1.00f, 1.00f);
     colors[ImGuiCol_Header] = ImVec4(1.00f, 0.00f, 0.498f, 0.65f);
+    colors[ImGuiCol_HeaderHovered] = ImVec4(1.00f, 0.00f, 0.498f, 0.85f);
+    colors[ImGuiCol_HeaderActive] = ImVec4(0.00f, 0.941f, 1.00f, 0.80f);
     colors[ImGuiCol_TitleBgActive] = ImVec4(0.10f, 0.04f, 0.20f, 0.95f);
+    colors[ImGuiCol_ScrollbarBg] = ImVec4(0.04f, 0.04f, 0.10f, 0.60f);
+    colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.00f, 0.941f, 1.00f, 0.45f);
+    colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.00f, 0.00f, 0.498f, 0.75f);
 
     ImGui::GetIO().FontGlobalScale = scale;
 }
@@ -128,6 +168,30 @@ void UIManager::recordCurrentWindowRect(std::size_t slot) noexcept {
     };
 }
 
+IScreen* UIManager::screenForId(ScreenId id) noexcept {
+    switch (id) {
+        case ScreenId::Title:
+            return &titleScreen_;
+        case ScreenId::MainMenu:
+            return &mainMenuScreen_;
+        case ScreenId::MusicHub:
+            return &musicHubScreen_;
+        case ScreenId::Garage:
+            return &garageScreen_;
+        case ScreenId::MapMode:
+            return &mapModeScreen_;
+        case ScreenId::Settings:
+            return &settingsScreen_;
+        case ScreenId::Playing:
+            return &hudScreen_;
+        case ScreenId::Paused:
+            return &pauseScreen_;
+        case ScreenId::Results:
+            return &resultsScreen_;
+    }
+    return &titleScreen_;
+}
+
 void UIManager::beginFrame(float dtSec) noexcept {
     if (!initialized_) {
         return;
@@ -141,6 +205,388 @@ void UIManager::beginFrame(float dtSec) noexcept {
     for (auto& rect : interactiveRects_) {
         rect.active = false;
     }
+}
+
+void UIManager::renderScreen(ScreenContext& ctx) noexcept {
+    if (!initialized_) {
+        return;
+    }
+
+    ctx.clearInteractiveRects();
+
+    if (!hasEnteredInitialScreen_) {
+        activeScreenId_ = ctx.activeScreen;
+        if (IScreen* initial = screenForId(activeScreenId_)) {
+            initial->onEnter(ctx);
+        }
+        hasEnteredInitialScreen_ = true;
+    } else if (ctx.activeScreen != activeScreenId_) {
+        if (IScreen* prev = screenForId(activeScreenId_)) {
+            prev->onExit(ctx);
+        }
+        activeScreenId_ = ctx.activeScreen;
+        if (IScreen* next = screenForId(activeScreenId_)) {
+            next->onEnter(ctx);
+        }
+    }
+
+    if (IScreen* current = screenForId(activeScreenId_)) {
+        current->render(ctx);
+    }
+
+    for (std::size_t i = 0; i < interactiveRects_.size(); ++i) {
+        interactiveRects_[i] = ctx.interactiveRects[i];
+    }
+}
+
+float UIManager::uiScale(const ScreenContext& ctx) noexcept {
+    const float density = std::isfinite(ctx.densityScale) ? ctx.densityScale : 2.0f;
+    return std::clamp(density * 0.72f, 1.0f, 2.5f);
+}
+
+float UIManager::dp(const ScreenContext& ctx, float dpVal) noexcept {
+    const float density = std::isfinite(ctx.densityScale) ? std::clamp(ctx.densityScale, 0.75f, 4.0f) : 2.0f;
+    return dpVal * density;
+}
+
+float UIManager::touchMinHeight(const ScreenContext& ctx) noexcept {
+    return dp(ctx, 48.0f);
+}
+
+void UIManager::recordWindowInteractive(ScreenContext& ctx) noexcept {
+    const ImVec2 pos = ImGui::GetWindowPos();
+    const ImVec2 size = ImGui::GetWindowSize();
+    ctx.addInteractiveRect(pos.x, pos.y, pos.x + size.x, pos.y + size.y);
+}
+
+void UIManager::drawChamferedRect(ImDrawList* draw,
+                                  const ImVec2& p0,
+                                  const ImVec2& p1,
+                                  float chamfer,
+                                  ImU32 fillCol,
+                                  ImU32 borderCol,
+                                  float thickness) noexcept {
+    if (!draw) {
+        return;
+    }
+    const float w = p1.x - p0.x;
+    const float h = p1.y - p0.y;
+    if (w <= 1.0f || h <= 1.0f) {
+        return;
+    }
+
+    const float c = std::clamp(chamfer, 0.0f, std::min(w, h) * 0.45f);
+    if (c <= 0.5f) {
+        if ((fillCol & IM_COL32_A_MASK) != 0u) {
+            draw->AddRectFilled(p0, p1, fillCol);
+        }
+        if ((borderCol & IM_COL32_A_MASK) != 0u && thickness > 0.0f) {
+            draw->AddRect(p0, p1, borderCol, 0.0f, 0, thickness);
+        }
+        return;
+    }
+
+    const ImVec2 pts[8] = {
+        ImVec2(p0.x + c, p0.y),
+        ImVec2(p1.x - c, p0.y),
+        ImVec2(p1.x,     p0.y + c),
+        ImVec2(p1.x,     p1.y - c),
+        ImVec2(p1.x - c, p1.y),
+        ImVec2(p0.x + c, p1.y),
+        ImVec2(p0.x,     p1.y - c),
+        ImVec2(p0.x,     p0.y + c),
+    };
+
+    if ((fillCol & IM_COL32_A_MASK) != 0u) {
+        draw->AddConvexPolyFilled(pts, 8, fillCol);
+    }
+    if ((borderCol & IM_COL32_A_MASK) != 0u && thickness > 0.0f) {
+        const ImU32 glowAlpha = ((borderCol >> IM_COL32_A_SHIFT) & 0xFFu) / 5u;
+        const ImU32 glowCol = (borderCol & ~IM_COL32_A_MASK) | (glowAlpha << IM_COL32_A_SHIFT);
+        draw->AddPolyline(pts, 8, glowCol, ImDrawFlags_Closed, thickness + 3.0f);
+        draw->AddPolyline(pts, 8, borderCol, ImDrawFlags_Closed, thickness);
+    }
+}
+
+bool UIManager::beginNeonPanel(const char* windowId,
+                               const ImVec2& pos,
+                               const ImVec2& size,
+                               const ImVec2& pivot,
+                               int windowFlags,
+                               ScreenContext& ctx,
+                               bool interactive,
+                               ImU32 borderCol) noexcept {
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
+    ImGuiWindowFlags finalFlags = static_cast<ImGuiWindowFlags>(windowFlags) |
+                                  ImGuiWindowFlags_NoDecoration |
+                                  ImGuiWindowFlags_NoSavedSettings |
+                                  ImGuiWindowFlags_NoMove |
+                                  ImGuiWindowFlags_NoFocusOnAppearing |
+                                  ImGuiWindowFlags_NoNav;
+
+    if (size.x > 0.0f && size.y > 0.0f) {
+        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+    } else {
+        if (size.x > 0.0f || size.y > 0.0f) {
+            ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+        }
+        finalFlags |= ImGuiWindowFlags_AlwaysAutoResize;
+    }
+
+    if (!interactive) {
+        finalFlags |= ImGuiWindowFlags_NoInputs;
+    }
+
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+
+    const bool open = ImGui::Begin(windowId ? windowId : "##NeonPanel", nullptr, finalFlags);
+    if (open) {
+        const ImVec2 wPos = ImGui::GetWindowPos();
+        const ImVec2 wSize = ImGui::GetWindowSize();
+        if ((finalFlags & ImGuiWindowFlags_NoBackground) == 0 &&
+            wSize.x > 2.0f && wSize.y > 2.0f) {
+            const float chamfer = std::clamp(dp(ctx, 9.0f), 4.0f, std::min(wSize.x, wSize.y) * 0.25f);
+            drawChamferedRect(ImGui::GetWindowDrawList(),
+                              wPos,
+                              ImVec2(wPos.x + wSize.x, wPos.y + wSize.y),
+                              chamfer,
+                              IM_COL32(10, 11, 24, 204),  // #0A0B18CC
+                              borderCol,
+                              std::max(1.25f, dp(ctx, 1.0f)));
+        }
+        if (interactive) {
+            recordWindowInteractive(ctx);
+        }
+    }
+    return open;
+}
+
+void UIManager::endNeonPanel() noexcept {
+    ImGui::End();
+    ImGui::PopStyleVar(1);
+    ImGui::PopStyleColor(2);
+}
+
+void UIManager::drawNeonHeading(const char* text, const ImVec4& color) noexcept {
+    if (!text || text[0] == '\0') {
+        return;
+    }
+    ImFont* font = ImGui::GetFont();
+    const float headingSize = ImGui::GetFontSize() * 1.18f;
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImVec2 textSize = font->CalcTextSizeA(headingSize, 2048.0f, 0.0f, text);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+
+    const ImU32 mainCol = ImGui::ColorConvertFloat4ToU32(color);
+    const ImU32 glowCol = ImGui::ColorConvertFloat4ToU32(
+        ImVec4(color.x, color.y, color.z, color.w * 0.28f));
+
+    draw->AddText(font, headingSize, ImVec2(pos.x + 1.0f, pos.y + 1.0f), glowCol, text);
+    draw->AddText(font, headingSize, pos, mainCol, text);
+
+    const float availW = std::max(textSize.x, ImGui::GetContentRegionAvail().x);
+    const float lineW = std::min(availW, textSize.x + 16.0f);
+    const float lineY = pos.y + textSize.y + 2.0f;
+    const ImU32 fadeCol = ImGui::ColorConvertFloat4ToU32(
+        ImVec4(color.x, color.y, color.z, 0.0f));
+    draw->AddRectFilledMultiColor(
+        ImVec2(pos.x, lineY),
+        ImVec2(pos.x + lineW, lineY + 2.0f),
+        mainCol,
+        fadeCol,
+        fadeCol,
+        mainCol);
+
+    ImGui::Dummy(ImVec2(textSize.x, textSize.y + 6.0f));
+}
+
+bool UIManager::neonButton(const char* label,
+                           const ImVec2& size,
+                           bool primary,
+                           bool enabled) noexcept {
+    const char* safeLabel = (label && label[0] != '\0') ? label : "##NeonBtn";
+    const char* textEnd = findRenderedTextEnd(safeLabel);
+    const ImVec2 textSize = ImGui::CalcTextSize(safeLabel, textEnd);
+    const ImGuiStyle& style = ImGui::GetStyle();
+
+    const float w = (size.x > 0.0f)
+                        ? size.x
+                        : std::max(textSize.x + style.FramePadding.x * 2.6f, 64.0f);
+    const float h = (size.y > 0.0f)
+                        ? size.y
+                        : std::max(textSize.y + style.FramePadding.y * 2.2f, 44.0f);
+
+    if (!enabled) {
+        ImGui::BeginDisabled(true);
+    }
+    const bool clicked = ImGui::InvisibleButton(safeLabel, ImVec2(w, h));
+    if (!enabled) {
+        ImGui::EndDisabled();
+    }
+
+    const bool hovered = enabled && ImGui::IsItemHovered();
+    const bool held = enabled && ImGui::IsItemActive();
+    const ImVec2 p0 = ImGui::GetItemRectMin();
+    const ImVec2 p1 = ImGui::GetItemRectMax();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+
+    ImU32 fillCol = IM_COL32(20, 24, 54, 222);
+    ImU32 borderCol = IM_COL32(0, 240, 255, 200);
+    ImU32 textCol = IM_COL32(238, 246, 255, 255);
+    ImU32 accentCol = IM_COL32(0, 240, 255, 190);
+
+    if (!enabled) {
+        fillCol = IM_COL32(14, 16, 30, 178);
+        borderCol = IM_COL32(95, 108, 138, 120);
+        textCol = IM_COL32(145, 155, 180, 150);
+        accentCol = IM_COL32(95, 108, 138, 80);
+    } else if (primary) {
+        if (held) {
+            fillCol = IM_COL32(0, 140, 175, 242);
+            borderCol = IM_COL32(0, 245, 255, 255);
+            accentCol = IM_COL32(255, 0, 127, 255);
+        } else if (hovered) {
+            fillCol = IM_COL32(118, 16, 98, 240);
+            borderCol = IM_COL32(255, 88, 185, 255);
+            accentCol = IM_COL32(0, 240, 255, 245);
+        } else {
+            fillCol = IM_COL32(66, 12, 74, 228);
+            borderCol = IM_COL32(255, 0, 127, 240);
+            accentCol = IM_COL32(0, 240, 255, 210);
+        }
+    } else {
+        if (held) {
+            fillCol = IM_COL32(84, 16, 78, 238);
+            borderCol = IM_COL32(255, 0, 127, 255);
+            accentCol = IM_COL32(255, 0, 127, 255);
+        } else if (hovered) {
+            fillCol = IM_COL32(34, 42, 92, 235);
+            borderCol = IM_COL32(0, 250, 255, 255);
+            accentCol = IM_COL32(0, 250, 255, 240);
+        }
+    }
+
+    const float chamfer = std::clamp(h * 0.22f, 4.0f, 12.0f);
+    drawChamferedRect(draw, p0, p1, chamfer, fillCol, borderCol, held ? 2.2f : 1.6f);
+
+    if (primary && enabled && w > 24.0f && h > 16.0f) {
+        draw->AddRectFilled(
+            ImVec2(p0.x + chamfer * 0.6f, p0.y + 5.0f),
+            ImVec2(p0.x + chamfer * 0.6f + 3.0f, p1.y - 5.0f),
+            accentCol,
+            1.0f);
+    }
+
+    if (textEnd > safeLabel) {
+        const ImVec2 textPos(
+            p0.x + (w - textSize.x) * 0.5f,
+            p0.y + (h - textSize.y) * 0.5f);
+        draw->AddText(ImVec2(textPos.x + 1.0f, textPos.y + 1.0f),
+                      IM_COL32(4, 6, 14, 175),
+                      safeLabel,
+                      textEnd);
+        draw->AddText(textPos, textCol, safeLabel, textEnd);
+    }
+
+    return enabled && clicked;
+}
+
+void UIManager::drawNeonProgressBar(float fraction01,
+                                    const ImVec2& size,
+                                    ImU32 colLeft,
+                                    ImU32 colRight,
+                                    const char* overlayText) noexcept {
+    const float f = std::isfinite(fraction01) ? std::clamp(fraction01, 0.0f, 1.0f) : 0.0f;
+    const float w = (size.x > 0.0f) ? size.x : std::max(80.0f, ImGui::GetContentRegionAvail().x);
+    const float h = (size.y > 0.0f) ? size.y : std::max(10.0f, ImGui::GetFrameHeight() * 0.65f);
+
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(w, h));
+    const ImVec2 p1(p0.x + w, p0.y + h);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+
+    const float chamfer = std::clamp(h * 0.25f, 2.0f, 7.0f);
+    drawChamferedRect(draw,
+                      p0,
+                      p1,
+                      chamfer,
+                      IM_COL32(8, 10, 22, 225),
+                      IM_COL32(0, 240, 255, 155),
+                      1.2f);
+
+    const float innerPad = 2.0f;
+    const float innerW = std::max(0.0f, w - innerPad * 2.0f);
+    const float fillW = innerW * f;
+    if (fillW > 1.5f && h > innerPad * 2.0f + 1.0f) {
+        const ImVec2 fp0(p0.x + innerPad, p0.y + innerPad);
+        const ImVec2 fp1(p0.x + innerPad + fillW, p1.y - innerPad);
+        draw->AddRectFilledMultiColor(fp0, fp1, colLeft, colRight, colRight, colLeft);
+        draw->AddRectFilled(
+            ImVec2(std::max(fp0.x, fp1.x - 2.5f), fp0.y),
+            fp1,
+            IM_COL32(255, 255, 255, 210));
+    }
+
+    if (overlayText && overlayText[0] != '\0') {
+        const char* textEnd = findRenderedTextEnd(overlayText);
+        const ImVec2 textSize = ImGui::CalcTextSize(overlayText, textEnd);
+        const ImVec2 textPos(p0.x + (w - textSize.x) * 0.5f, p0.y + (h - textSize.y) * 0.5f);
+        draw->AddText(ImVec2(textPos.x + 1.0f, textPos.y + 1.0f),
+                      IM_COL32(4, 6, 14, 215),
+                      overlayText,
+                      textEnd);
+        draw->AddText(textPos, IM_COL32(245, 250, 255, 255), overlayText, textEnd);
+    }
+}
+
+void UIManager::drawBackHeader(ScreenContext& ctx,
+                               const char* title,
+                               ScreenId backTarget) noexcept {
+    const float margin = dp(ctx, 14.0f);
+    const float btnH = touchMinHeight(ctx);
+    const float padY = dp(ctx, 8.0f);
+    const float headerH = btnH + padY * 2.0f;
+    const float headerW = std::max(dp(ctx, 280.0f), ctx.viewportWidth - margin * 2.0f);
+
+    if (beginNeonPanel("##BackHeaderBar",
+                       ImVec2(margin, margin),
+                       ImVec2(headerW, headerH),
+                       ImVec2(0.0f, 0.0f),
+                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse,
+                       ctx,
+                       true,
+                       IM_COL32(0, 240, 255, 215))) {
+        const float backW = dp(ctx, 112.0f);
+        if (neonButton("< BACK", ImVec2(backW, btnH), false, true)) {
+            ctx.requestScreen(backTarget);
+        }
+
+        ImGui::SameLine(0.0f, dp(ctx, 16.0f));
+        const float curY = ImGui::GetCursorPosY();
+        const float textH = ImGui::GetTextLineHeight() * 1.18f;
+        const float offsetY = std::max(0.0f, (btnH - textH) * 0.5f - dp(ctx, 2.0f));
+        ImGui::SetCursorPosY(curY + offsetY);
+        drawNeonHeading(title ? title : "", ImVec4(0.0f, 0.941f, 1.0f, 1.0f));
+
+        if (ctx.profile != nullptr) {
+            char walletBuf[64];
+            std::snprintf(walletBuf,
+                          sizeof(walletBuf),
+                          "LV %u  |  %llu CR",
+                          ctx.profile->level,
+                          static_cast<unsigned long long>(ctx.profile->credits));
+            const float rightTextW = ImGui::CalcTextSize(walletBuf).x;
+            const float targetX = std::max(backW + dp(ctx, 180.0f),
+                                           headerW - rightTextW - dp(ctx, 22.0f));
+            ImGui::SameLine();
+            ImGui::SetCursorPosX(targetX);
+            ImGui::SetCursorPosY(padY + std::max(0.0f, (btnH - ImGui::GetTextLineHeight()) * 0.5f));
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f), "%s", walletBuf);
+        }
+    }
+    endNeonPanel();
 }
 
 void UIManager::renderPhase1Overlay(const FrameTimingStats& stats,

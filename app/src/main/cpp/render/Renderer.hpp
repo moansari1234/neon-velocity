@@ -116,6 +116,15 @@ public:
         activePaletteId_ = paletteId;
     }
 
+    /// Enables or disables custom per-slot vehicle colors (body, trim, rim, trail).
+    void setCustomVehicleColors(bool enabled, const VehicleVisualColors& colors) noexcept {
+        useCustomVehicleColors_ = enabled;
+        customVehicleColors_ = colors;
+    }
+
+    bool hasCustomVehicleColors() const noexcept { return useCustomVehicleColors_; }
+    const VehicleVisualColors& customVehicleColors() const noexcept { return customVehicleColors_; }
+
     VehicleId activeVehicleId() const noexcept { return activeVehicleId_; }
     MapId activeMapId() const noexcept { return activeMapId_; }
     PaletteId activePaletteId() const noexcept { return activePaletteId_; }
@@ -219,6 +228,8 @@ private:
     VehicleId activeVehicleId_ = VehicleId::Vector84;
     MapId activeMapId_ = MapId::OutrunSunset;
     PaletteId activePaletteId_ = PaletteId::OutrunClassic;
+    bool useCustomVehicleColors_ = false;
+    VehicleVisualColors customVehicleColors_{};
 
     float audioBassPulse_ = 0.0f;
     bool hasLiveAudioPulse_ = false;

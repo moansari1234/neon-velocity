@@ -15,16 +15,20 @@
 #include "gameplay/TrackGenerator.hpp"
 #include "gameplay/VehicleController.hpp"
 #include "jni/AndroidBridge.hpp"
+#include "progression/ProgressionSystem.hpp"
+#include "progression/SaveManager.hpp"
 #include "render/Camera.hpp"
 #include "render/ParticleSystem.hpp"
 #include "render/Renderer.hpp"
 #include "ui/UIManager.hpp"
+#include "ui/screens/IScreen.hpp"
 
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 
 struct android_app;
@@ -56,10 +60,16 @@ private:
 
     void startAudioWorker();
     void stopAudioWorker() noexcept;
-    void requestTrackAndMode(int32_t index, RaceModeId mode) noexcept;
+    void requestTrackAndMode(int32_t index, RaceModeId mode, bool startRaceOnReady = false) noexcept;
     void audioWorkerLoop();
     void updateLiveSpectrum(float dtSec) noexcept;
     void restartCurrentRace(bool resetAudioClock) noexcept;
+    void enterMenuCruise() noexcept;
+    void applySettingsFromProfile() noexcept;
+    void syncLoadoutFromProfile() noexcept;
+    void syncCustomVehicleColorsToRenderer() noexcept;
+    void handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept;
+    void finalizeCompletedOrFailedRace() noexcept;
     SectionType sampleSectionAt(double timeSec) noexcept;
     float sampleBeatMapEnergyAt(double timeSec) const noexcept;
 
@@ -69,10 +79,16 @@ private:
     VehicleController vehicle_;
     TrackGenerator trackGen_;
     RaceSession raceSession_;
+    RaceSession menuIdleSession_;
     Camera camera_;
     ParticleSystem particles_;
     Renderer renderer_;
     UIManager uiManager_;
+
+    ProgressionSystem progression_;
+    SaveManager saveManager_;
+    PlayerProfile profile_{};
+    ScreenContext screenCtx_{};
 
     AudioEngine audioEngine_;
     AudioDecoder audioDecoder_;
@@ -85,6 +101,9 @@ private:
     VehicleId activeVehicleId_ = VehicleId::Vector84;
     MapId activeMapId_ = MapId::OutrunSunset;
     PaletteId activePaletteId_ = PaletteId::OutrunClassic;
+    std::string activeTrackHash_ = "neon_horizon";
+    bool activeTrackIsBuiltIn_ = true;
+    bool activeRaceRecorded_ = false;
     std::size_t sectionCursor_ = 0;
     float trailEmitAccumSec_ = 0.0f;
     double postTrackTimerSec_ = 0.0;
@@ -92,6 +111,7 @@ private:
     std::mutex pendingMapMutex_;
     BeatMap pendingBeatMap_;
     RaceModeId pendingBeatMapMode_ = RaceModeId::Standard;
+    bool pendingStartRaceOnLoad_ = false;
     std::atomic<bool> hasPendingBeatMap_{false};
 
     std::array<float, FFTConstants::kWindowSize> liveFftWindow_{};
@@ -107,8 +127,12 @@ private:
     bool hasPendingTrackRequest_ = false;
     int32_t requestedTrackIdx_ = 0;
     RaceModeId requestedRaceMode_ = RaceModeId::Standard;
+    bool requestedStartRaceOnReady_ = false;
 
     std::atomic<int32_t> activeTrackIdx_{0};
+    std::atomic<int32_t> cachedBuiltInCount_{0};
+    std::atomic<bool> preCacheDone_{false};
+    std::atomic<bool> allowAudioAutoPlay_{true};
     std::atomic<bool> trackLoading_{true};
     std::atomic<bool> userPaused_{false};
     std::atomic<float> activeTrackBpm_{108.0f};

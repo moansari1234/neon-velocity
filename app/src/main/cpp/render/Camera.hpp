@@ -11,7 +11,8 @@ enum class CameraMode : uint8_t {
     Chase = 0,
     CinematicLow,
     CinematicOrbit,
-    CinematicHighSweep
+    CinematicHighSweep,
+    GarageTurntable
 };
 
 /// Chase camera with smooth lateral follow, subtle banking roll tilt,
@@ -24,6 +25,9 @@ public:
     static constexpr float kFollowOffsetZ = 5.85f;
     static constexpr float kLookAheadZ = -18.0f;
     static constexpr float kCinematicCycleSec = 6.5f;
+    static constexpr float kGarageOrbitRadius = 5.4f;
+    static constexpr float kGarageDefaultYawRad = 0.65f;
+    static constexpr float kGarageDefaultPitchDeg = 10.0f;
 
     Camera() noexcept = default;
 
@@ -35,6 +39,13 @@ public:
     /// Enables or disables automatic dramatic angle cycling for Cinematic race mode.
     void setCinematicMode(bool enabled) noexcept;
     bool isCinematicMode() const noexcept { return cinematicMode_; }
+
+    /// Enables or disables 360-degree Garage turntable orbit around the vehicle.
+    void setGarageTurntable(bool enabled,
+                            float yawRad = kGarageDefaultYawRad,
+                            float pitchDeg = kGarageDefaultPitchDeg) noexcept;
+    bool isGarageTurntable() const noexcept { return garageTurntable_; }
+
     CameraMode activeCameraMode() const noexcept { return activeMode_; }
 
     /// Computes dynamic target FOV in [62, 84] deg from smooth energy, Overdrive, and mode speed.
@@ -79,9 +90,14 @@ private:
     glm::vec3 prevLookTarget_{0.0f, 0.95f, kLookAheadZ};
 
     bool cinematicMode_ = false;
+    bool garageTurntable_ = false;
     CameraMode activeMode_ = CameraMode::Chase;
     float cinematicTimerSec_ = 0.0f;
     float cinematicOrbitPhase_ = 0.0f;
+    float targetGarageYawRad_ = kGarageDefaultYawRad;
+    float smoothedGarageYawRad_ = kGarageDefaultYawRad;
+    float targetGaragePitchDeg_ = kGarageDefaultPitchDeg;
+    float smoothedGaragePitchDeg_ = kGarageDefaultPitchDeg;
 
     float shakeTimer_ = 0.0f;
     float shakeDuration_ = 0.22f;

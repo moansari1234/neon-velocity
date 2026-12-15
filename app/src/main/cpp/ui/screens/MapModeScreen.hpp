@@ -4,7 +4,7 @@
 
 namespace neon {
 
-/// Stub interface for Phase 5 Map & Race Mode Selector (5 maps, 4 modes, START RACE).
+/// Phase 5 Map & Race Mode Selector (5 maps with live 3D preview, 4 race modes, START RACE).
 class MapModeScreen : public IScreen {
 public:
     ScreenId id() const noexcept override { return ScreenId::MapMode; }

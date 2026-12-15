@@ -766,7 +766,16 @@ void Renderer::renderScene(const VehicleController& vehicle,
 
     // 1e. Active Player Vehicle + Wheels / Hover Plasma Rings + Active Overdrive Split Wing
     if (score.isVehicleFlickerVisible()) {
-        const VehicleVisualColors vColors = Catalog::defaultVehicleColors(activeVehicleId_);
+        const VehicleVisualColors defaultColors = Catalog::defaultVehicleColors(activeVehicleId_);
+        const VehicleVisualColors vColors =
+            useCustomVehicleColors_
+                ? VehicleVisualColors{
+                      .body = glm::vec4(glm::clamp(glm::vec3(customVehicleColors_.body), 0.0f, 1.0f), 1.0f),
+                      .trim = glm::vec4(glm::clamp(glm::vec3(customVehicleColors_.trim), 0.0f, 1.0f), 1.0f),
+                      .rim = glm::vec4(glm::clamp(glm::vec3(customVehicleColors_.rim), 0.0f, 1.0f), 1.0f),
+                      .trail = glm::vec4(glm::clamp(glm::vec3(customVehicleColors_.trail), 0.0f, 1.0f), 1.0f),
+                  }
+                : defaultColors;
         const float hoverBob = vehAsset.isHoverbike
                                    ? (0.045f * std::sin(elapsedTimeSec * 4.8f))
                                    : 0.0f;
@@ -776,8 +785,12 @@ void Renderer::renderScene(const VehicleController& vehicle,
         carBase = glm::rotate(carBase, glm::radians(carRollDeg), glm::vec3(0.0f, 0.0f, 1.0f));
         carBase = glm::rotate(carBase, glm::radians(carPitchDeg), glm::vec3(1.0f, 0.0f, 0.0f));
 
-        const glm::vec4 trimBase = glm::mix(vColors.trim, palColors.primary, 0.78f);
-        const glm::vec4 rimBase = glm::mix(vColors.rim, palColors.secondary, 0.78f);
+        const float paletteBlend =
+            useCustomVehicleColors_
+                ? (Catalog::palette(activePaletteId_).isPrismatic ? 0.30f : 0.14f)
+                : 0.78f;
+        const glm::vec4 trimBase = glm::mix(vColors.trim, palColors.primary, paletteBlend);
+        const glm::vec4 rimBase = glm::mix(vColors.rim, palColors.secondary, paletteBlend);
         const glm::vec4 trimCol = glm::mix(
             trimBase,
             glm::vec4(1.0f, 0.88f, 0.30f, 1.0f),

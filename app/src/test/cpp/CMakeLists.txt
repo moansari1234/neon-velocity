@@ -27,6 +27,7 @@ add_executable(neonvelocity_tests
     test_audio_dsp.cpp
     test_gameplay_phase3.cpp
     test_phase4.cpp
+    test_progression.cpp
 )
 
 target_link_libraries(neonvelocity_tests

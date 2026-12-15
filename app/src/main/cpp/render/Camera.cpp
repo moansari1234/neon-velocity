@@ -30,9 +30,13 @@ void Camera::reset() noexcept {
     lookTarget_ = glm::vec3(0.0f, 0.95f, kLookAheadZ);
     prevLookTarget_ = lookTarget_;
 
-    activeMode_ = cinematicMode_ ? CameraMode::CinematicLow : CameraMode::Chase;
+    activeMode_ = garageTurntable_
+                      ? CameraMode::GarageTurntable
+                      : (cinematicMode_ ? CameraMode::CinematicLow : CameraMode::Chase);
     cinematicTimerSec_ = 0.0f;
     cinematicOrbitPhase_ = 0.0f;
+    smoothedGarageYawRad_ = targetGarageYawRad_;
+    smoothedGaragePitchDeg_ = targetGaragePitchDeg_;
 
     shakeTimer_ = 0.0f;
     shakeAmplitude_ = 0.0f;
@@ -51,7 +55,31 @@ void Camera::setCinematicMode(bool enabled) noexcept {
     }
     cinematicMode_ = enabled;
     cinematicTimerSec_ = 0.0f;
-    activeMode_ = enabled ? CameraMode::CinematicLow : CameraMode::Chase;
+    if (!garageTurntable_) {
+        activeMode_ = enabled ? CameraMode::CinematicLow : CameraMode::Chase;
+    }
+}
+
+void Camera::setGarageTurntable(bool enabled, float yawRad, float pitchDeg) noexcept {
+    const bool wasEnabled = garageTurntable_;
+    garageTurntable_ = enabled;
+
+    const float safeYaw = std::isfinite(yawRad) ? yawRad : kGarageDefaultYawRad;
+    const float safePitch = std::isfinite(pitchDeg)
+                                ? std::clamp(pitchDeg, -5.0f, 55.0f)
+                                : kGarageDefaultPitchDeg;
+    targetGarageYawRad_ = safeYaw;
+    targetGaragePitchDeg_ = safePitch;
+
+    if (enabled) {
+        if (!wasEnabled) {
+            smoothedGarageYawRad_ = safeYaw;
+            smoothedGaragePitchDeg_ = safePitch;
+        }
+        activeMode_ = CameraMode::GarageTurntable;
+    } else {
+        activeMode_ = cinematicMode_ ? CameraMode::CinematicLow : CameraMode::Chase;
+    }
 }
 
 float Camera::computeTargetFov(float smoothEnergy,
@@ -95,6 +123,17 @@ void Camera::computeDesiredPose(float followX,
                                8.40f);
             outTarget = glm::vec3(followX * 0.45f, 0.65f, -26.0f);
             break;
+
+        case CameraMode::GarageTurntable: {
+            const float pitchRad = glm::radians(smoothedGaragePitchDeg_);
+            const float horizRadius = kGarageOrbitRadius * std::cos(pitchRad);
+            const float camY = std::max(0.45f, 0.58f + kGarageOrbitRadius * std::sin(pitchRad));
+            outPos = glm::vec3(followX + std::sin(smoothedGarageYawRad_) * horizRadius,
+                               camY,
+                               std::cos(smoothedGarageYawRad_) * horizRadius);
+            outTarget = glm::vec3(followX, 0.55f, 0.0f);
+            break;
+        }
     }
 }
 
@@ -112,12 +151,18 @@ void Camera::step(float dtSec,
     prevCamPos_ = camPos_;
     prevLookTarget_ = lookTarget_;
 
-    // Smooth camera tracking (~0.72x of car lateral movement keeps road framed nicely)
-    const float desiredX = targetCarX * 0.72f;
+    // Smooth camera tracking (~0.72x of car lateral movement keeps road framed nicely;
+    // 1.0x in Garage turntable so orbit centers cleanly on the vehicle).
+    const float desiredX = garageTurntable_ ? targetCarX : (targetCarX * 0.72f);
     const float followLerp = std::min(1.0f, dtSec * 12.0f);
     posX_ += (desiredX - posX_) * followLerp;
 
-    if (cinematicMode_) {
+    if (garageTurntable_) {
+        activeMode_ = CameraMode::GarageTurntable;
+        const float orbitLerp = std::min(1.0f, dtSec * 14.0f);
+        smoothedGarageYawRad_ += (targetGarageYawRad_ - smoothedGarageYawRad_) * orbitLerp;
+        smoothedGaragePitchDeg_ += (targetGaragePitchDeg_ - smoothedGaragePitchDeg_) * orbitLerp;
+    } else if (cinematicMode_) {
         cinematicTimerSec_ += dtSec;
         cinematicOrbitPhase_ += dtSec * 0.55f;
         const std::size_t idx =
@@ -128,7 +173,9 @@ void Camera::step(float dtSec,
         activeMode_ = CameraMode::Chase;
     }
 
-    const float rollScale = (activeMode_ == CameraMode::CinematicLow) ? 0.32f : 0.22f;
+    const float rollScale = garageTurntable_
+                                ? 0.0f
+                                : ((activeMode_ == CameraMode::CinematicLow) ? 0.32f : 0.22f);
     const float desiredRoll = carRollDeg * rollScale;
     const float rollLerp = std::min(1.0f, dtSec * 10.0f);
     rollDeg_ += (desiredRoll - rollDeg_) * rollLerp;
@@ -141,12 +188,13 @@ void Camera::step(float dtSec,
     glm::vec3 desiredTarget(0.0f);
     computeDesiredPose(posX_, activeMode_, desiredCamPos, desiredTarget);
 
-    if (!cinematicMode_ &&
+    if (!cinematicMode_ && !garageTurntable_ &&
         glm::dot(camPos_ - desiredCamPos, camPos_ - desiredCamPos) < 0.002f) {
         camPos_ = desiredCamPos;
         lookTarget_ = desiredTarget;
     } else {
-        const float poseLerp = std::min(1.0f, dtSec * (cinematicMode_ ? 3.2f : 12.0f));
+        const float poseRate = garageTurntable_ ? 10.0f : (cinematicMode_ ? 3.2f : 12.0f);
+        const float poseLerp = std::min(1.0f, dtSec * poseRate);
         camPos_ += (desiredCamPos - camPos_) * poseLerp;
         lookTarget_ += (desiredTarget - lookTarget_) * poseLerp;
     }

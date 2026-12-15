@@ -71,6 +71,8 @@ add_library(neonvelocity_core STATIC
     gameplay/RaceSession.cpp
     gameplay/TrackGenerator.cpp
     gameplay/VehicleController.cpp
+    progression/ProgressionSystem.cpp
+    progression/SaveManager.cpp
     render/Camera.cpp
     render/ParticleSystem.cpp
     render/ProceduralMeshBuilder.cpp
@@ -152,6 +154,15 @@ if(ANDROID)
         render/Shader.cpp
         render/Renderer.cpp
         ui/UIManager.cpp
+        ui/screens/TitleScreen.cpp
+        ui/screens/MainMenuScreen.cpp
+        ui/screens/MusicHubScreen.cpp
+        ui/screens/GarageScreen.cpp
+        ui/screens/MapModeScreen.cpp
+        ui/screens/SettingsScreen.cpp
+        ui/screens/HudScreen.cpp
+        ui/screens/PauseScreen.cpp
+        ui/screens/ResultsScreen.cpp
     )
 
     target_include_directories(neonvelocity

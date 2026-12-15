@@ -3,6 +3,7 @@
 #include "audio/BeatMap.hpp"
 #include "core/GameState.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -53,23 +54,62 @@ struct PlayerProfile {
     ProfileSettings settings{};
     std::unordered_map<std::string, TrackHighScore> highScores;
     std::vector<std::string> recentYouTubeUrls;
+    std::vector<std::string> recentTrackHashes;
+    std::vector<std::string> clearedBuiltInTracks;
+    std::vector<RecentLocalTrack> recentLocalTracks;
 };
 
-/// Stub interface for Phase 5 atomic JSON persistence (`profile.json.tmp` -> `profile.json`)
-/// and BeatMap cache (`cacheDir/beatmaps/<hash>.json`).
+/// Atomic JSON persistence (`profile.json.tmp` -> `profile.json`) and
+/// path-sanitized BeatMap cache (`<cacheDir>/beatmaps/<safeHash>.json`).
 class SaveManager {
 public:
     static constexpr std::size_t kMaxRecentYouTubeUrls = 15;
+    static constexpr std::size_t kMaxRecentLocalTracks = 15;
+    static constexpr std::size_t kMaxRecentTrackHashes = 3;
+    static constexpr uint32_t kCurrentSchemaVersion = 1;
 
-    virtual ~SaveManager() = default;
+    SaveManager() noexcept = default;
+    ~SaveManager() = default;
 
-    virtual bool init(const std::string& internalDataDir, const std::string& cacheDir) = 0;
-    virtual bool load(PlayerProfile& outProfile) = 0;
-    virtual bool saveAtomic(const PlayerProfile& profile) = 0;
-    virtual bool resetProfile(PlayerProfile& outFreshProfile) = 0;
+    /// Initializes internal data and cache directories and prepares `profile.json` path.
+    bool init(const std::string& internalDataDir, const std::string& cacheDir);
 
-    virtual bool cacheBeatMap(const BeatMap& beatMap) = 0;
-    virtual bool loadCachedBeatMap(const std::string& trackHash, BeatMap& outBeatMap) = 0;
+    /// Loads `profile.json`, validates schemaVersion == 1, and sanitizes all fields.
+    /// Resets `outProfile` to defaults and returns false if missing or corrupt.
+    bool load(PlayerProfile& outProfile);
+
+    /// Atomically writes `profile` via `profile.json.tmp` + flush/close + rename.
+    bool saveAtomic(const PlayerProfile& profile);
+
+    /// Resets `outFreshProfile` to clean defaults and atomically persists it.
+    bool resetProfile(PlayerProfile& outFreshProfile);
+
+    /// Caches a BeatMap under `<cacheDir>/beatmaps/<safeHash>.json`.
+    bool cacheBeatMap(const BeatMap& beatMap);
+
+    /// Loads a cached BeatMap by `trackHash` (sanitized against path traversal).
+    bool loadCachedBeatMap(const std::string& trackHash, BeatMap& outBeatMap);
+
+    bool isInitialized() const noexcept { return initialized_; }
+    const std::string& profilePath() const noexcept { return profilePath_; }
+
+    /// Clamps settings, validates equipped/unlocked items, enforces caps, and fixes invalid values.
+    static void sanitizeProfile(PlayerProfile& profile);
+
+    /// Inserts `url` at the front of `recentYouTubeUrls`, deduplicating and capping at 15.
+    static void pushRecentYouTubeUrl(PlayerProfile& profile, const std::string& url);
+
+    /// Inserts `track` at the front of `recentLocalTracks`, deduplicating and capping at 15.
+    static void pushRecentLocalTrack(PlayerProfile& profile, const RecentLocalTrack& track);
+
+    /// Records `trackHash` at the front of the 3-run `recentTrackHashes` sliding history.
+    static void pushRecentTrackHash(PlayerProfile& profile, const std::string& trackHash);
+
+private:
+    std::string internalDataDir_;
+    std::string cacheDir_;
+    std::string profilePath_;
+    bool initialized_ = false;
 };
 
 }  // namespace neon

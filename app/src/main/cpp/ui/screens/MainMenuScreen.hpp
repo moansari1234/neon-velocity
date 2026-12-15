@@ -4,7 +4,7 @@
 
 namespace neon {
 
-/// Stub interface for Phase 5 Main Menu (Driver Level, XP bar, Credits, PLAY/GARAGE/MAPS/SETTINGS).
+/// Phase 5 Main Menu (Driver Level, XP bar, Beat Credits, PLAY/GARAGE/MAPS/SETTINGS, Loadout summary).
 class MainMenuScreen : public IScreen {
 public:
     ScreenId id() const noexcept override { return ScreenId::MainMenu; }

@@ -1,8 +1,12 @@
 #pragma once
 
+#include "gameplay/Catalog.hpp"
 #include "gameplay/RaceMode.hpp"
+#include "progression/SaveManager.hpp"
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace neon {
 
@@ -48,15 +52,53 @@ struct RewardBreakdown {
     uint32_t levelsGained = 0;
 };
 
-/// Stub interface for Phase 5 balanced progression economy & anti-exploit reward math.
+/// Balanced progression economy, rank evaluator, unlock/equip validator, and profile mutator.
 class ProgressionSystem {
 public:
-    virtual ~ProgressionSystem() = default;
+    static constexpr uint32_t kFirstClearBonusCredits = 200;
+    static constexpr uint32_t kLevelUpBonusCredits = 250;
+    static constexpr float kFreshTrackBonusRatio = 0.15f;
 
-    virtual RankGrade computeRank(float accuracyRatio, uint32_t obstacleHits) const noexcept = 0;
-    virtual float rankMultiplier(RankGrade rank) const noexcept = 0;
-    virtual uint64_t xpRequiredForLevel(uint32_t level) const noexcept = 0;
-    virtual RewardBreakdown evaluateRun(const RunSummaryInput& input) const noexcept = 0;
+    ProgressionSystem() noexcept = default;
+    ~ProgressionSystem() = default;
+
+    RankGrade computeRank(float accuracyRatio, uint32_t obstacleHits) const noexcept;
+    float rankMultiplier(RankGrade rank) const noexcept;
+    static uint64_t xpRequiredForLevel(uint32_t level) noexcept;
+    RewardBreakdown evaluateRun(const RunSummaryInput& input) const noexcept;
+
+    /// Evaluates run rewards using `profile` state, applies credits/XP/level/highScores/history,
+    /// and returns the itemized breakdown.
+    RewardBreakdown applyRunToProfile(PlayerProfile& profile,
+                                      const std::string& trackHash,
+                                      bool isBuiltInTrack,
+                                      const RunSummaryInput& input,
+                                      uint64_t finalScore,
+                                      uint32_t maxCombo,
+                                      bool* outIsNewBest = nullptr) const;
+
+    static const char* rankToString(RankGrade rank) noexcept;
+    static RankGrade rankFromString(std::string_view str) noexcept;
+    static const char* milestoneTitleForLevel(uint32_t level) noexcept;
+
+    static bool isVehicleUnlocked(const PlayerProfile& profile, VehicleId id) noexcept;
+    static bool isMapUnlocked(const PlayerProfile& profile, MapId id) noexcept;
+    static bool isPaletteUnlocked(const PlayerProfile& profile, PaletteId id) noexcept;
+
+    /// Unlocks item if affordable and not yet unlocked; idempotent if already unlocked (no extra charge).
+    static bool unlockVehicle(PlayerProfile& profile, VehicleId id);
+    static bool unlockMap(PlayerProfile& profile, MapId id);
+    static bool unlockPalette(PlayerProfile& profile, PaletteId id);
+
+    /// Equips item only if already unlocked; returns false without modifying profile otherwise.
+    static bool equipVehicle(PlayerProfile& profile, VehicleId id);
+    static bool equipMap(PlayerProfile& profile, MapId id);
+    static bool equipPalette(PlayerProfile& profile, PaletteId id);
+
+    static bool isFreshTrack(const PlayerProfile& profile, std::string_view trackHash) noexcept;
+    static bool isFirstBuiltInClear(const PlayerProfile& profile,
+                                    std::string_view trackHash,
+                                    bool isBuiltInTrack) noexcept;
 };
 
 }  // namespace neon

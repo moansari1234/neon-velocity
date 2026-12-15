@@ -157,6 +157,9 @@ if(ANDROID)
 
     target_compile_features(neonvelocity PRIVATE cxx_std_20)
     target_compile_options(neonvelocity PRIVATE -Wall -Wextra -fno-exceptions)
+    target_link_options(neonvelocity PRIVATE
+        "-Wl,-u,Java_com_google_androidgamesdk_GameActivity_initializeNativeCode"
+    )
 
     target_link_libraries(neonvelocity
         PRIVATE

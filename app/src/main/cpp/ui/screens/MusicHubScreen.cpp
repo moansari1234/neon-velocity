@@ -62,7 +62,20 @@ void drawSpectrumStrip(const SpectrumFrame* spectrum,
 
 }  // namespace
 
+void MusicHubScreen::ensureCachedTrackKeys() noexcept {
+    if (!builtInIdKeys_[0].empty()) {
+        return;
+    }
+    SynthTrackGenerator synthGen;
+    for (std::size_t i = 0; i < SynthTrackGenerator::kTrackCount; ++i) {
+        const SynthTrackDescriptor desc =
+            synthGen.getDescriptor(SynthTrackGenerator::trackIdFromIndex(i));
+        builtInIdKeys_[i] = desc.idHash ? desc.idHash : "";
+    }
+}
+
 void MusicHubScreen::onEnter(ScreenContext& ctx) noexcept {
+    ensureCachedTrackKeys();
     if (ctx.youtubeModeActive) {
         activeTab_ = Tab::YouTubeMode;
     } else if (!ctx.isBuiltInTrackSelected) {
@@ -142,6 +155,7 @@ void MusicHubScreen::render(ScreenContext& ctx) {
 }
 
 void MusicHubScreen::renderBuiltInTab(ScreenContext& ctx, float availW, float /*availH*/) {
+    ensureCachedTrackKeys();
     // Compact live 32-band spectrum visualizer strip
     if (ctx.liveSpectrum != nullptr) {
         const float eqH = UIManager::dp(ctx, 40.0f);
@@ -197,7 +211,7 @@ void MusicHubScreen::renderBuiltInTab(ScreenContext& ctx, float availW, float /*
         // Best score / rank badge or First Clear indicator
         const float badgeX = rowPos.x + std::max(UIManager::dp(ctx, 210.0f), cardW * 0.42f);
         if (ctx.profile != nullptr) {
-            const auto hsIt = ctx.profile->highScores.find(desc.idHash);
+            const auto hsIt = ctx.profile->highScores.find(builtInIdKeys_[i]);
             if (hsIt != ctx.profile->highScores.end() && hsIt->second.bestScore > 0u) {
                 char scoreBuf[96];
                 std::snprintf(scoreBuf,

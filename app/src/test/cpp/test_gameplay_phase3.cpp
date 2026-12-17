@@ -422,3 +422,50 @@ TEST_CASE("RaceSession live streaming mode spawns, hits, compacts, and completes
     session.step(2.35, 1.0f / 120.0f, 2);
     REQUIRE(session.state().isFinished);
 }
+
+TEST_CASE("ParticleSystem enforces GraphicsTier caps and emission scaling without allocations",
+          "[phase7][particles][graphics]") {
+    REQUIRE(neon::ParticleSystem::maxParticlesForTier(neon::GraphicsTier::Low) == 256u);
+    REQUIRE(neon::ParticleSystem::maxParticlesForTier(neon::GraphicsTier::Medium) == 384u);
+    REQUIRE(neon::ParticleSystem::maxParticlesForTier(neon::GraphicsTier::High) == 512u);
+
+    neon::ParticleSystem particles;
+    particles.setGraphicsTier(neon::GraphicsTier::Low);
+    REQUIRE(particles.init());
+    REQUIRE(particles.graphicsTier() == neon::GraphicsTier::Low);
+    REQUIRE(particles.activeCap() == 256u);
+
+    // 50% emission scaling on Low (36 -> 18) and strict 256-slot cap enforcement.
+    particles.emitSparks(glm::vec3(0.0f), 36u, glm::vec4(1.0f));
+    particles.step(0.001f);
+    REQUIRE(particles.activeCount() == 18u);
+
+    particles.clear();
+    particles.emitSparks(glm::vec3(0.0f), 600u, glm::vec4(1.0f));
+    particles.step(0.001f);
+    REQUIRE(particles.activeCount() == 256u);
+
+    // 75% emission scaling on Medium (36 -> 27) and 384-slot cap enforcement.
+    particles.clear();
+    particles.setGraphicsTier(neon::GraphicsTier::Medium);
+    REQUIRE(particles.activeCap() == 384u);
+    particles.emitSparks(glm::vec3(0.0f), 36u, glm::vec4(1.0f));
+    particles.step(0.001f);
+    REQUIRE(particles.activeCount() == 27u);
+
+    particles.clear();
+    particles.emitSparks(glm::vec3(0.0f), 600u, glm::vec4(1.0f));
+    particles.step(0.001f);
+    REQUIRE(particles.activeCount() == 384u);
+
+    // High tier allows full 512 particles; downscaling immediately clamps live count.
+    particles.clear();
+    particles.setGraphicsTier(neon::GraphicsTier::High);
+    REQUIRE(particles.activeCap() == 512u);
+    particles.emitSparks(glm::vec3(0.0f), 512u, glm::vec4(1.0f));
+    particles.step(0.001f);
+    REQUIRE(particles.activeCount() == 512u);
+
+    particles.setGraphicsTier(neon::GraphicsTier::Low);
+    REQUIRE(particles.activeCount() <= 256u);
+}

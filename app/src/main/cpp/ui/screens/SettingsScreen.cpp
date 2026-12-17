@@ -423,12 +423,12 @@ void SettingsScreen::renderGraphicsTab(ScreenContext& ctx,
 
     ImGui::Spacing();
     if (profile.settings.graphicsTier == GraphicsTier::Low) {
-        ImGui::TextColored(kGoldVec, "LOW: 1 quarter-res Bloom pass | 50%% particle cap | Battery saver");
+        ImGui::TextColored(kGoldVec, "LOW: 1 quarter-res Bloom pass | 50%% particle cap (256) | 60 FPS battery saver");
     } else if (profile.settings.graphicsTier == GraphicsTier::Medium) {
-        ImGui::TextColored(kCyanVec, "MEDIUM: 2 Bloom passes | 75%% particle density | Balanced 60 FPS");
+        ImGui::TextColored(kCyanVec, "MEDIUM: 2 Bloom passes | 75%% particle cap (384) | Balanced 60 FPS");
     } else {
         ImGui::TextColored(kMagentaVec,
-                           "HIGH: Full MRT HDR Bloom + Chromatic Aberration | 512 particles | Target 60-120 FPS");
+                           "HIGH: 3-pass MRT HDR Bloom + Chromatic Aberration | 512 particles | Target 60-120 FPS");
     }
 
     ImGui::Spacing();

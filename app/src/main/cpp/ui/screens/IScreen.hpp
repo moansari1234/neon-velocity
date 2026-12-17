@@ -57,7 +57,10 @@ struct ScreenContext {
     bool audioCaptureActive = false;
     bool youtubeTapBpmFallback = false;
     float manualTapBpm = 120.0f;
+    int32_t youtubePlayerState = -2;
+    std::string youtubeVideoTitle;
     std::string audioCaptureStatusReason = "Tap-BPM Sync Fallback";
+    std::string localAudioStatusText;
 
     // Preview Loadout & Garage Turntable Orbit
     RaceModeId selectedRaceMode = RaceModeId::Standard;
@@ -99,6 +102,7 @@ struct ScreenContext {
     bool browseLocalMusicRequested = false;
     bool openYouTubeRequested = false;
     bool requestAudioCaptureRequested = false;
+    bool stopAudioCaptureRequested = false;
     bool triggerMetronomeClickRequested = false;
     bool triggerTapBpmBeatRequested = false;
     std::string requestedYouTubeUrl;
@@ -150,6 +154,7 @@ struct ScreenContext {
         browseLocalMusicRequested = false;
         openYouTubeRequested = false;
         requestAudioCaptureRequested = false;
+        stopAudioCaptureRequested = false;
         triggerMetronomeClickRequested = false;
         triggerTapBpmBeatRequested = false;
         requestedYouTubeUrl.clear();

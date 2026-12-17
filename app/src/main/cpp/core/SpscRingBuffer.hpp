@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -21,6 +22,21 @@ public:
     static constexpr std::size_t kMask = CapacityPow2 - 1;
 
     SpscRingBuffer() noexcept = default;
+
+    static constexpr std::size_t capacity() noexcept { return CapacityPow2; }
+
+    /// Returns true if the buffer currently has no items to read.
+    bool empty() const noexcept {
+        return writeIndex_.load(std::memory_order_acquire) ==
+               readIndex_.load(std::memory_order_acquire);
+    }
+
+    /// Returns true if the buffer is currently full.
+    bool full() const noexcept {
+        const std::size_t w = writeIndex_.load(std::memory_order_acquire);
+        const std::size_t r = readIndex_.load(std::memory_order_acquire);
+        return (w - r) >= CapacityPow2;
+    }
 
     /// Returns number of items currently available to read (consumer side).
     std::size_t availableRead() const noexcept {

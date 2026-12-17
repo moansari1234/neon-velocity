@@ -264,17 +264,34 @@ void MusicHubScreen::renderDeviceMusicTab(ScreenContext& ctx, float availW, floa
     const float btnH = UIManager::touchMinHeight(ctx);
     const float contentW = std::max(UIManager::dp(ctx, 260.0f), availW - UIManager::dp(ctx, 14.0f));
 
+    if (ctx.liveSpectrum != nullptr && !ctx.isBuiltInTrackSelected && !ctx.youtubeModeActive) {
+        const float eqH = UIManager::dp(ctx, 40.0f);
+        drawSpectrumStrip(ctx.liveSpectrum, contentW, eqH, UIManager::dp(ctx, 5.0f));
+        ImGui::Spacing();
+    }
+
     if (UIManager::neonButton("BROWSE LOCAL MUSIC (MP3 / WAV / OGG)",
                               ImVec2(contentW, btnH + UIManager::dp(ctx, 6.0f)),
                               true,
-                              true)) {
+                              !ctx.trackLoading)) {
         ctx.browseLocalMusicRequested = true;
     }
 
     ImGui::Spacing();
-    ImGui::TextColored(
-        ImVec4(0.75f, 0.86f, 0.96f, 0.90f),
-        "Imports device audio via Android SAF, detects BPM + beats, and caches BeatMaps locally.");
+    if (ctx.trackLoading && !ctx.isBuiltInTrackSelected && !ctx.youtubeModeActive) {
+        ImGui::TextColored(
+            ImVec4(0.0f, 0.941f, 1.0f, 0.98f),
+            "Decoding & analyzing audio BeatMap — please wait...");
+    } else if (!ctx.localAudioStatusText.empty()) {
+        ImGui::TextColored(
+            ImVec4(0.55f, 0.98f, 0.78f, 0.95f),
+            "%s",
+            ctx.localAudioStatusText.c_str());
+    } else {
+        ImGui::TextColored(
+            ImVec4(0.75f, 0.86f, 0.96f, 0.90f),
+            "Imports device audio via Android SAF, detects BPM + beats, and caches BeatMaps locally.");
+    }
     ImGui::Spacing();
 
     UIManager::drawNeonHeading("RECENT LOCAL TRACKS");
@@ -376,12 +393,18 @@ void MusicHubScreen::renderYouTubeTab(ScreenContext& ctx, float availW, float /*
     const float contentW = std::max(UIManager::dp(ctx, 260.0f), availW - UIManager::dp(ctx, 14.0f));
     const float btnH = UIManager::touchMinHeight(ctx);
 
-    // 1. Capture Mode Status Pill + Consent Card
+    if (ctx.liveSpectrum != nullptr) {
+        const float eqH = UIManager::dp(ctx, 36.0f);
+        drawSpectrumStrip(ctx.liveSpectrum, contentW, eqH, UIManager::dp(ctx, 5.0f));
+        ImGui::Spacing();
+    }
+
+    // 1. Capture Mode Status Pill + Live BPM Readout
     const bool liveReady = ctx.audioCaptureActive && !ctx.youtubeTapBpmFallback;
     const ImU32 statusFill = liveReady ? IM_COL32(8, 52, 46, 220) : IM_COL32(58, 30, 12, 220);
     const ImU32 statusBorder = liveReady ? IM_COL32(30, 255, 175, 235) : IM_COL32(255, 175, 40, 235);
-    const char* statusTitle = liveReady ? "CAPTURE MODE: LIVE AUDIO CAPTURE READY"
-                                        : "CAPTURE MODE: TAP-BPM SYNC FALLBACK";
+    const char* statusTitle = liveReady ? "LIVE AUDIO CAPTURE READY"
+                                        : "TAP-BPM SYNC FALLBACK";
 
     const ImVec2 stP0 = ImGui::GetCursorScreenPos();
     const float stH = UIManager::dp(ctx, 40.0f);
@@ -395,11 +418,13 @@ void MusicHubScreen::renderYouTubeTab(ScreenContext& ctx, float availW, float /*
         statusBorder,
         1.5f);
 
-    char statusLine[192];
+    const float shownBpm = liveReady ? ctx.activeTrackBpm : ctx.manualTapBpm;
+    char statusLine[224];
     std::snprintf(statusLine,
                   sizeof(statusLine),
-                  "%s%s%s",
+                  "%s (%.0f BPM)%s%s",
                   statusTitle,
+                  shownBpm,
                   ctx.audioCaptureStatusReason.empty() ? "" : "  —  ",
                   ctx.audioCaptureStatusReason.empty() ? "" : ctx.audioCaptureStatusReason.c_str());
     ImGui::GetWindowDrawList()->AddText(
@@ -407,6 +432,19 @@ void MusicHubScreen::renderYouTubeTab(ScreenContext& ctx, float availW, float /*
                stP0.y + (stH - ImGui::GetTextLineHeight()) * 0.5f),
         liveReady ? IM_COL32(120, 255, 200, 255) : IM_COL32(255, 215, 110, 255),
         statusLine);
+
+    if (!ctx.youtubeVideoTitle.empty()) {
+        ImGui::Spacing();
+        const char* stateLabel = (ctx.youtubePlayerState == 1) ? "PLAYING"
+                                 : (ctx.youtubePlayerState == 2) ? "PAUSED"
+                                 : (ctx.youtubePlayerState == 3) ? "BUFFERING"
+                                 : (ctx.youtubePlayerState == 0) ? "ENDED"
+                                                                 : "READY";
+        ImGui::TextColored(ImVec4(0.0f, 0.941f, 1.0f, 0.96f),
+                           "PiP Video [%s]: %s",
+                           stateLabel,
+                           ctx.youtubeVideoTitle.c_str());
+    }
 
     ImGui::Spacing();
 
@@ -472,8 +510,13 @@ void MusicHubScreen::renderYouTubeTab(ScreenContext& ctx, float availW, float /*
                                    consentW - capBtnW - tapToggleW - UIManager::dp(ctx, 44.0f));
 
     ImGui::SetCursorScreenPos(ImVec2(conP0.x + UIManager::dp(ctx, 14.0f), actY));
-    if (UIManager::neonButton("GRANT CAPTURE PERMISSION", ImVec2(capBtnW, btnH), !ctx.audioCaptureActive, true)) {
-        ctx.requestAudioCaptureRequested = true;
+    const char* capBtnLabel = ctx.audioCaptureActive ? "STOP AUDIO CAPTURE" : "GRANT CAPTURE PERMISSION";
+    if (UIManager::neonButton(capBtnLabel, ImVec2(capBtnW, btnH), !ctx.audioCaptureActive, true)) {
+        if (ctx.audioCaptureActive) {
+            ctx.stopAudioCaptureRequested = true;
+        } else {
+            ctx.requestAudioCaptureRequested = true;
+        }
     }
 
     ImGui::SetCursorScreenPos(ImVec2(conP0.x + UIManager::dp(ctx, 22.0f) + capBtnW, actY));
@@ -491,9 +534,13 @@ void MusicHubScreen::renderYouTubeTab(ScreenContext& ctx, float availW, float /*
     if (UIManager::neonButton("SELECT MAP >",
                               ImVec2(raceYtW, btnH),
                               true,
-                              ctx.youtubeModeActive || ytUrlBuffer_[0] != '\0')) {
+                              ctx.youtubeModeActive || ctx.youtubePipActive || ytUrlBuffer_[0] != '\0')) {
         ctx.youtubeModeActive = true;
         ctx.isBuiltInTrackSelected = false;
+        ctx.activeTrackBpm =
+            (ctx.audioCaptureActive && !ctx.youtubeTapBpmFallback) ? ctx.activeTrackBpm : ctx.manualTapBpm;
+        ctx.selectedTrackTitle =
+            !ctx.youtubeVideoTitle.empty() ? ctx.youtubeVideoTitle : std::string("YouTube Live Track");
         if (ytUrlBuffer_[0] != '\0' && !ctx.youtubePipActive) {
             ctx.openYouTubeRequested = true;
             ctx.requestedYouTubeUrl = std::string(ytUrlBuffer_.data());

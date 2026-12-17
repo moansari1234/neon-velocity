@@ -388,3 +388,37 @@ TEST_CASE("TrackGenerator curve bounds, drop elevation, Camera FOV & Cinematic m
     }
     REQUIRE(particles.activeCount() == 0u);
 }
+
+TEST_CASE("RaceSession live streaming mode spawns, hits, compacts, and completes cleanly",
+          "[phase6][gameplay][live]") {
+    neon::RaceSession session;
+    session.startLive(neon::RaceModeId::Standard, 0.0);
+    REQUIRE(session.isLiveMode());
+
+    const neon::BeatEvent batch1[2] = {
+        {1.00, 1, neon::BeatStrength::Strong, 0.7f},
+        {2.00, 2, neon::BeatStrength::Normal, 0.6f},
+    };
+    const neon::ObstacleEvent obs1[1] = {
+        {1.50, 0},
+    };
+    session.appendLiveEvents(batch1, 2, obs1, 1);
+
+    // Collect first orb at 1.00 in lane 1 -> PERFECT
+    session.step(1.00, 1.0f / 120.0f, 1);
+    REQUIRE(session.state().perfectCount == 1u);
+    REQUIRE_FALSE(session.state().isFinished);
+
+    // Pass obstacle cleanly in lane 2
+    session.step(1.50, 1.0f / 120.0f, 2);
+    REQUIRE(session.state().hitCount == 0u);
+
+    // Collect second orb at 2.00 in lane 2 -> PERFECT
+    session.step(2.00, 1.0f / 120.0f, 2);
+    REQUIRE(session.state().perfectCount == 2u);
+    REQUIRE_FALSE(session.state().isFinished);  // Wait until live track end is signaled
+
+    session.markLiveTrackEnded();
+    session.step(2.35, 1.0f / 120.0f, 2);
+    REQUIRE(session.state().isFinished);
+}

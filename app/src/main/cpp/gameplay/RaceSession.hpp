@@ -139,6 +139,20 @@ public:
     /// Initializes a new race session. Allocates entity storage once per race start only.
     void start(const BeatMap& beatMap, RaceModeId mode);
 
+    /// Initializes a live streaming race session (YouTube Mode / Pipeline B).
+    /// Pre-reserves fixed entity storage once at race start so step()/appendLiveEvents() never allocate.
+    void startLive(RaceModeId mode, double durationSec = 0.0);
+
+    /// Appends newly predicted live beats/obstacles without heap allocation during gameplay.
+    void appendLiveEvents(const BeatEvent* beats,
+                          std::size_t beatCount,
+                          const ObstacleEvent* obstacles,
+                          std::size_t obstacleCount) noexcept;
+
+    void setLiveTrackDuration(double durationSec) noexcept;
+    void markLiveTrackEnded() noexcept;
+    bool isLiveMode() const noexcept { return isLiveMode_; }
+
     /// Resynchronizes spawn/despawn cursors cleanly after an audio seek jump.
     void syncAfterSeek(double audioTimeSec) noexcept;
 
@@ -208,6 +222,8 @@ private:
     std::size_t spawnedObsEnd_ = 0;
 
     float hitFlashTimerSec_ = 0.0f;
+    bool isLiveMode_ = false;
+    bool liveTrackEnded_ = false;
 };
 
 }  // namespace neon

@@ -18,6 +18,8 @@ void RaceSession::start(const BeatMap& beatMap, RaceModeId mode) {
 
     pendingEvents_.clear();
     hitFlashTimerSec_ = 0.0f;
+    isLiveMode_ = false;
+    liveTrackEnded_ = false;
 
     orbs_.clear();
     orbs_.reserve(beatMap.beats.size());
@@ -52,6 +54,118 @@ void RaceSession::start(const BeatMap& beatMap, RaceModeId mode) {
     spawnedOrbEnd_ = 0;
     activeObsBegin_ = 0;
     spawnedObsEnd_ = 0;
+}
+
+void RaceSession::startLive(RaceModeId mode, double durationSec) {
+    modeCfg_ = getRaceModeConfig(mode);
+    state_ = RaceScoreState{};
+    state_.shieldEnergy = modeCfg_.initialShield;
+    state_.hardcoreRechargeTarget =
+        (modeCfg_.hardcoreRechargeBeats > 0)
+            ? static_cast<uint32_t>(modeCfg_.hardcoreRechargeBeats)
+            : 0u;
+    state_.trackDurationSec = (std::isfinite(durationSec) && durationSec > 0.0) ? durationSec : 0.0;
+    state_.autopilotTargetLane = 1;
+
+    pendingEvents_.clear();
+    hitFlashTimerSec_ = 0.0f;
+    isLiveMode_ = true;
+    liveTrackEnded_ = false;
+
+    orbs_.clear();
+    if (orbs_.capacity() < 2048u) {
+        orbs_.reserve(2048u);
+    }
+    obstacles_.clear();
+    if (obstacles_.capacity() < 1024u) {
+        obstacles_.reserve(1024u);
+    }
+
+    activeOrbBegin_ = 0;
+    spawnedOrbEnd_ = 0;
+    activeObsBegin_ = 0;
+    spawnedObsEnd_ = 0;
+}
+
+void RaceSession::appendLiveEvents(const BeatEvent* beats,
+                                   std::size_t beatCount,
+                                   const ObstacleEvent* obstacles,
+                                   std::size_t obstacleCount) noexcept {
+    if (!isLiveMode_) {
+        return;
+    }
+
+    if (beats && beatCount > 0u) {
+        if (activeOrbBegin_ > 0u &&
+            (orbs_.size() + beatCount > orbs_.capacity() || activeOrbBegin_ >= 128u)) {
+            const std::size_t liveCount = orbs_.size() - activeOrbBegin_;
+            if (liveCount > 0u) {
+                std::copy(orbs_.begin() + static_cast<std::ptrdiff_t>(activeOrbBegin_),
+                          orbs_.end(),
+                          orbs_.begin());
+            }
+            orbs_.resize(liveCount);
+            spawnedOrbEnd_ = (spawnedOrbEnd_ >= activeOrbBegin_) ? (spawnedOrbEnd_ - activeOrbBegin_) : 0u;
+            activeOrbBegin_ = 0u;
+        }
+
+        for (std::size_t i = 0; i < beatCount && orbs_.size() < orbs_.capacity(); ++i) {
+            const BeatEvent& ev = beats[i];
+            if (!std::isfinite(ev.timeSec)) {
+                continue;
+            }
+            if (!orbs_.empty() && ev.timeSec < orbs_.back().timeSec - 1e-4) {
+                continue;
+            }
+            OrbEntity orb;
+            orb.timeSec = ev.timeSec;
+            orb.lane = std::clamp(ev.lane, 0, 2);
+            orb.strength = ev.strength;
+            orb.energy = ev.energy;
+            orbs_.push_back(orb);
+        }
+    }
+
+    if (modeCfg_.obstacleDensity > 0.0f && obstacles && obstacleCount > 0u) {
+        if (activeObsBegin_ > 0u &&
+            (obstacles_.size() + obstacleCount > obstacles_.capacity() || activeObsBegin_ >= 64u)) {
+            const std::size_t liveCount = obstacles_.size() - activeObsBegin_;
+            if (liveCount > 0u) {
+                std::copy(obstacles_.begin() + static_cast<std::ptrdiff_t>(activeObsBegin_),
+                          obstacles_.end(),
+                          obstacles_.begin());
+            }
+            obstacles_.resize(liveCount);
+            spawnedObsEnd_ = (spawnedObsEnd_ >= activeObsBegin_) ? (spawnedObsEnd_ - activeObsBegin_) : 0u;
+            activeObsBegin_ = 0u;
+        }
+
+        for (std::size_t i = 0; i < obstacleCount && obstacles_.size() < obstacles_.capacity(); ++i) {
+            const ObstacleEvent& ev = obstacles[i];
+            if (!std::isfinite(ev.timeSec)) {
+                continue;
+            }
+            if (!obstacles_.empty() && ev.timeSec < obstacles_.back().timeSec - 1e-4) {
+                continue;
+            }
+            ObstacleEntity obs;
+            obs.timeSec = ev.timeSec;
+            obs.lane = std::clamp(ev.lane, 0, 2);
+            obstacles_.push_back(obs);
+        }
+    }
+}
+
+void RaceSession::setLiveTrackDuration(double durationSec) noexcept {
+    if (isLiveMode_ && std::isfinite(durationSec) && durationSec > 0.0) {
+        state_.trackDurationSec = durationSec;
+    }
+}
+
+void RaceSession::markLiveTrackEnded() noexcept {
+    if (isLiveMode_) {
+        liveTrackEnded_ = true;
+    }
 }
 
 void RaceSession::syncAfterSeek(double audioTimeSec) noexcept {
@@ -378,10 +492,20 @@ void RaceSession::step(double audioTimeSec, float dtSec, int32_t playerLane) noe
             }
         }
     }
-    if (!state_.isFailed && state_.trackDurationSec > 0.0 &&
-        audioTimeSec >= state_.trackDurationSec && allOrbsResolved) {
-        state_.isFinished = true;
-        pendingEvents_.raceCompleted = true;
+    if (!state_.isFailed) {
+        if (isLiveMode_) {
+            const bool durationReached =
+                (state_.trackDurationSec > 0.0 && audioTimeSec >= state_.trackDurationSec + 0.25);
+            if (allOrbsResolved && (liveTrackEnded_ || durationReached)) {
+                state_.isFinished = true;
+                pendingEvents_.raceCompleted = true;
+            }
+        } else if (state_.trackDurationSec > 0.0 &&
+                   audioTimeSec >= state_.trackDurationSec &&
+                   allOrbsResolved) {
+            state_.isFinished = true;
+            pendingEvents_.raceCompleted = true;
+        }
     }
 }
 

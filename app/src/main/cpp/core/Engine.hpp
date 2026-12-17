@@ -4,6 +4,7 @@
 #include "audio/AudioEngine.hpp"
 #include "audio/BeatMap.hpp"
 #include "audio/FFTProcessor.hpp"
+#include "audio/LiveBeatPredictor.hpp"
 #include "audio/OfflineBeatAnalyzer.hpp"
 #include "audio/SynthTrackGenerator.hpp"
 #include "core/GameState.hpp"
@@ -61,6 +62,13 @@ private:
     void startAudioWorker();
     void stopAudioWorker() noexcept;
     void requestTrackAndMode(int32_t index, RaceModeId mode, bool startRaceOnReady = false) noexcept;
+    void requestLocalTrackAndMode(const std::string& filePath,
+                                  const std::string& displayName,
+                                  const std::string& knownHash,
+                                  RaceModeId mode,
+                                  bool startRaceOnReady = false);
+    void startYouTubeLiveRace(RaceModeId mode) noexcept;
+    void pollBridgeEvents();
     void audioWorkerLoop();
     void updateLiveSpectrum(float dtSec) noexcept;
     void restartCurrentRace(bool resetAudioClock) noexcept;
@@ -73,6 +81,7 @@ private:
     SectionType sampleSectionAt(double timeSec) noexcept;
     float sampleBeatMapEnergyAt(double timeSec) const noexcept;
 
+    LiveBeatPredictor liveBeatPredictor_;
     AndroidBridge bridge_;
     Clock clock_;
     InputManager input_;
@@ -102,8 +111,15 @@ private:
     MapId activeMapId_ = MapId::OutrunSunset;
     PaletteId activePaletteId_ = PaletteId::OutrunClassic;
     std::string activeTrackHash_ = "neon_horizon";
+    std::string activeLocalPath_;
     bool activeTrackIsBuiltIn_ = true;
     bool activeRaceRecorded_ = false;
+    bool isYoutubeRace_ = false;
+    int32_t youtubeState_ = -2;
+    double youtubeSyncTimeSec_ = 0.0;
+    double youtubeDurationSec_ = 0.0;
+    double youtubeFallbackClockSec_ = 0.0;
+    std::string youtubeVideoTitle_;
     std::size_t sectionCursor_ = 0;
     float trailEmitAccumSec_ = 0.0f;
     double postTrackTimerSec_ = 0.0;
@@ -112,22 +128,38 @@ private:
     BeatMap pendingBeatMap_;
     RaceModeId pendingBeatMapMode_ = RaceModeId::Standard;
     bool pendingStartRaceOnLoad_ = false;
+    bool pendingIsBuiltIn_ = true;
+    bool pendingLoadFailed_ = false;
+    std::string pendingLocalPath_;
+    std::string pendingLocalError_;
     std::atomic<bool> hasPendingBeatMap_{false};
 
     std::array<float, FFTConstants::kWindowSize> liveFftWindow_{};
     std::array<float, 512> livePopScratch_{};
+    std::array<BeatEvent, 32> liveBeatScratch_{};
+    std::array<ObstacleEvent, 32> liveObsScratch_{};
     SpectrumFrame liveSpectrum_{};
     float liveBassPulse_ = 0.0f;
     float liveSmoothEnergy_ = 0.20f;
+
+    enum class WorkerRequestKind : uint8_t {
+        None = 0,
+        BuiltIn,
+        LocalFile
+    };
 
     std::mutex workerMutex_;
     std::condition_variable workerCv_;
     std::thread audioWorkerThread_;
     bool workerStop_ = false;
     bool hasPendingTrackRequest_ = false;
+    WorkerRequestKind requestedKind_ = WorkerRequestKind::None;
     int32_t requestedTrackIdx_ = 0;
     RaceModeId requestedRaceMode_ = RaceModeId::Standard;
     bool requestedStartRaceOnReady_ = false;
+    std::string requestedLocalPath_;
+    std::string requestedLocalDisplayName_;
+    std::string requestedLocalHash_;
 
     std::atomic<int32_t> activeTrackIdx_{0};
     std::atomic<int32_t> cachedBuiltInCount_{0};

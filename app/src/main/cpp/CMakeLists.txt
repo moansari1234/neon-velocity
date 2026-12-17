@@ -65,6 +65,7 @@ add_library(neonvelocity_core STATIC
     audio/AudioEngine.cpp
     audio/BeatMap.cpp
     audio/FFTProcessor.cpp
+    audio/LiveBeatPredictor.cpp
     audio/OfflineBeatAnalyzer.cpp
     audio/SynthTrackGenerator.cpp
     gameplay/Catalog.cpp

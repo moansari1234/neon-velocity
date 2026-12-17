@@ -28,6 +28,7 @@ add_executable(neonvelocity_tests
     test_gameplay_phase3.cpp
     test_phase4.cpp
     test_progression.cpp
+    test_live_beat.cpp
 )
 
 target_link_libraries(neonvelocity_tests

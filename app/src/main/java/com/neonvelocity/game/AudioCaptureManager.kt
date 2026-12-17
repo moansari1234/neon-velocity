@@ -109,7 +109,9 @@ class AudioCaptureManager(
         projectionLauncher = activity.registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
         ) { result ->
-            if (destroyed) return@registerForActivityResult
+            if (destroyed || activity.isFinishing || activity.isDestroyed) {
+                return@registerForActivityResult
+            }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 onStatusChanged(false, "Requires Android 10+ — Tap-BPM Sync")
                 return@registerForActivityResult
@@ -127,12 +129,17 @@ class AudioCaptureManager(
                 putExtra(AudioCaptureService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(AudioCaptureService.EXTRA_RESULT_DATA, data)
             }
-            ContextCompat.startForegroundService(activity, serviceIntent)
+            try {
+                ContextCompat.startForegroundService(activity, serviceIntent)
+            } catch (_: Exception) {
+                captureActive = false
+                onStatusChanged(false, "Capture service blocked — Tap-BPM Sync")
+            }
         }
     }
 
     fun requestCapturePermission() {
-        if (destroyed) return
+        if (destroyed || activity.isFinishing || activity.isDestroyed) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             onStatusChanged(false, "Requires Android 10+ — Tap-BPM Sync")
             return
@@ -148,7 +155,11 @@ class AudioCaptureManager(
             onStatusChanged(false, "MediaProjection unavailable — Tap-BPM Sync")
             return
         }
-        launcher.launch(manager.createScreenCaptureIntent())
+        try {
+            launcher.launch(manager.createScreenCaptureIntent())
+        } catch (_: Exception) {
+            onStatusChanged(false, "Capture prompt unavailable — Tap-BPM Sync")
+        }
     }
 
     fun stopCapture() {
@@ -177,14 +188,24 @@ class AudioCaptureManager(
             val now = SystemClock.elapsedRealtime()
             playbackActiveStartMs = now
             lastNonSilentMs = now
-            mainHandler.post {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
                 if (!destroyed) {
                     startWatchdogIfNeeded()
                 }
+            } else {
+                mainHandler.post {
+                    if (!destroyed && playbackActive) {
+                        startWatchdogIfNeeded()
+                    }
+                }
             }
         } else {
-            mainHandler.post {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
                 stopWatchdog()
+            } else {
+                mainHandler.post {
+                    stopWatchdog()
+                }
             }
         }
     }
@@ -193,6 +214,7 @@ class AudioCaptureManager(
 
     fun destroy() {
         destroyed = true
+        playbackActive = false
         AudioCaptureService.setListener(null)
         stopCapture()
         mainHandler.removeCallbacksAndMessages(null)
@@ -210,7 +232,7 @@ class AudioCaptureManager(
     }
 
     private fun handleSilentFallback() {
-        if (!captureActive) return
+        if (destroyed || !captureActive) return
         captureActive = false
         suppressNextStopStatus = true
         try {

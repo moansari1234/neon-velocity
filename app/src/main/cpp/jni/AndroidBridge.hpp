@@ -10,6 +10,15 @@ namespace neon {
 
 class LiveBeatPredictor;
 
+/// Audio focus / becoming-noisy event delivered from Kotlin MainActivity.
+enum class AudioFocusEvent : int32_t {
+    Gain = 0,
+    Loss = 1,
+    LossTransient = 2,
+    LossTransientCanDuck = 3,
+    BecomingNoisy = 4
+};
+
 /// Event delivered from Kotlin SAF local audio picker.
 struct LocalAudioSelectionEvent {
     std::string filePath;
@@ -28,6 +37,21 @@ struct YouTubeStateEvent {
 struct AudioCaptureStatusEvent {
     bool active = false;
     std::string reason;
+};
+
+/// RAII helper keeping a long-lived native loop thread (e.g. android_main) attached to JavaVM
+/// so per-frame JNI calls like haptics avoid repeated Attach/DetachCurrentThread churn.
+class ScopedJniThreadAttach {
+public:
+    explicit ScopedJniThreadAttach(JavaVM* vm) noexcept;
+    ~ScopedJniThreadAttach();
+
+    ScopedJniThreadAttach(const ScopedJniThreadAttach&) = delete;
+    ScopedJniThreadAttach& operator=(const ScopedJniThreadAttach&) = delete;
+
+private:
+    JavaVM* vm_ = nullptr;
+    bool attachedHere_ = false;
 };
 
 /// Thin JNI bridge between C++ engine and Kotlin MainActivity.
@@ -64,14 +88,18 @@ public:
     void controlYouTubePlayer(const char* action) const;
     void requestAudioCapturePermission() const;
     void stopAudioCapture() const;
+    bool requestAudioFocus() const;
+    void abandonAudioFocus() const;
 
     /// Thread-safe polling from the engine main loop (fast atomic check; zero locks/allocs when empty).
     bool pollLocalAudioSelected(LocalAudioSelectionEvent& outEvent);
     bool pollYouTubeStateChanged(YouTubeStateEvent& outEvent);
     bool pollAudioCaptureStatus(AudioCaptureStatusEvent& outEvent);
+    bool pollAudioFocusChanged(AudioFocusEvent& outEvent);
 
 private:
     void callVoidMethod(jmethodID methodId) const;
+    bool callBoolMethod(jmethodID methodId) const;
     void callStringVoidMethod(jmethodID methodId, const char* arg) const;
 
     JavaVM* vm_ = nullptr;
@@ -82,6 +110,8 @@ private:
     jmethodID controlYouTubePlayerMethodId_ = nullptr;
     jmethodID requestAudioCaptureMethodId_ = nullptr;
     jmethodID stopAudioCaptureMethodId_ = nullptr;
+    jmethodID requestAudioFocusMethodId_ = nullptr;
+    jmethodID abandonAudioFocusMethodId_ = nullptr;
     AAssetManager* assetManager_ = nullptr;
     std::string internalDataPath_;
 };

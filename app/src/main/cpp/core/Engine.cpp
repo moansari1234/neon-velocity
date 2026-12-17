@@ -1,11 +1,13 @@
 #include "core/Engine.hpp"
 
 #include <android/configuration.h>
+#include <android/input.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <game-activity/native_app_glue/android_native_app_glue.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -32,7 +34,8 @@ bool motionEventFilter(const GameActivityMotionEvent* event) {
     const int32_t source = event->source;
     return (source & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN ||
            (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
-           (source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD;
+           (source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD ||
+           (source & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD;
 }
 
 glm::vec4 unpackRgba(uint32_t rgba) noexcept {
@@ -70,6 +73,8 @@ void Engine::run(android_app* app) {
     if (!app) {
         return;
     }
+
+    ScopedJniThreadAttach jniAttach(app->activity ? app->activity->vm : nullptr);
 
     app->userData = this;
     app->onAppCmd = handleAppCmdThunk;
@@ -122,6 +127,7 @@ void Engine::run(android_app* app) {
     applySettingsFromProfile();
     syncLoadoutFromProfile();
 
+    allowAudioAutoPlay_.store(false, std::memory_order_release);
     startAudioWorker();
 
     vehicle_.reset(1);
@@ -129,24 +135,27 @@ void Engine::run(android_app* app) {
     trackGen_.reset();
     camera_.reset();
     particles_.init();
+    particles_.setGraphicsTier(profile_.settings.graphicsTier);
+    renderer_.setGraphicsTier(profile_.settings.graphicsTier);
     clock_.resetTick();
     fpsWindowStartSec_ = clock_.elapsedSec();
 
     while (running_) {
         int events = 0;
         android_poll_source* source = nullptr;
-        const bool shouldAnimate = hasWindow_ && isResumed_;
-        const int timeoutMs = shouldAnimate ? 0 : -1;
-
-        while (ALooper_pollOnce(timeoutMs, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
+        for (;;) {
+            const bool shouldAnimate = hasWindow_ && isResumed_ && renderer_.isReady();
+            const int timeoutMs = shouldAnimate ? 0 : -1;
+            const int pollRes = ALooper_pollOnce(
+                timeoutMs, nullptr, &events, reinterpret_cast<void**>(&source));
+            if (pollRes < 0) {
+                break;
+            }
             if (source) {
                 source->process(app, source);
             }
-            if (app->destroyRequested != 0) {
+            if (app->destroyRequested != 0 || !running_) {
                 running_ = false;
-                break;
-            }
-            if (hasWindow_ && isResumed_) {
                 break;
             }
         }
@@ -155,13 +164,37 @@ void Engine::run(android_app* app) {
             break;
         }
 
-        if (hasWindow_ && isResumed_ && renderer_.isReady()) {
-            tickAndRender(app);
+        if (hasWindow_ && isResumed_) {
+            if (!renderer_.isReady() && renderer_.needsContextReinit() && app->window != nullptr) {
+                uiManager_.shutdown();
+                particles_.shutdown();
+                renderer_.shutdown();
+                updateWindowMetrics(app);
+                if (renderer_.init(app->window, bridge_.assetManager())) {
+                    if (!particles_.initGpu(bridge_.assetManager())) {
+                        __android_log_print(ANDROID_LOG_WARN, kLogTag, "ParticleSystem GPU init failed");
+                    }
+                    particles_.setGraphicsTier(profile_.settings.graphicsTier);
+                    renderer_.setGraphicsTier(profile_.settings.graphicsTier);
+                    uiManager_.init(renderer_.width(), renderer_.height(),
+                                    renderer_.densityScale());
+                    syncCustomVehicleColorsToRenderer();
+                } else {
+                    hasWindow_ = false;
+                }
+                clock_.resetTick();
+                accumulatorSec_ = 0.0;
+            }
+
+            if (hasWindow_ && renderer_.isReady()) {
+                tickAndRender(app);
+            }
         }
     }
 
     stopAudioWorker();
     bridge_.stopAudioCapture();
+    bridge_.abandonAudioFocus();
     bridge_.setLiveBeatPredictor(nullptr);
     audioEngine_.shutdown();
     fftProcessor_.shutdown();
@@ -172,36 +205,133 @@ void Engine::run(android_app* app) {
     bridge_.shutdown();
 }
 
+void Engine::pauseActiveRaceForInterruption(bool pauseMenuAudioToo) noexcept {
+    const bool wasPlayingRace = (screenCtx_.activeScreen == ScreenId::Playing);
+    const bool wasPausedRace = (screenCtx_.activeScreen == ScreenId::Paused);
+
+    if (wasPlayingRace) {
+        userPaused_.store(true, std::memory_order_release);
+        screenCtx_.activeScreen = ScreenId::Paused;
+        if (uiManager_.isInitialized()) {
+            uiManager_.pauseScreen().onEnter(screenCtx_);
+        }
+        if (isYoutubeRace_ || screenCtx_.youtubePipActive) {
+            bridge_.controlYouTubePlayer("PAUSE");
+        }
+        audioEngine_.pause();
+    } else if (wasPausedRace) {
+        userPaused_.store(true, std::memory_order_release);
+        if (uiManager_.isInitialized()) {
+            uiManager_.pauseScreen().onEnter(screenCtx_);
+        }
+        if (isYoutubeRace_ || screenCtx_.youtubePipActive) {
+            bridge_.controlYouTubePlayer("PAUSE");
+        }
+        audioEngine_.pause();
+    } else if (pauseMenuAudioToo) {
+        if (screenCtx_.youtubePipActive) {
+            bridge_.controlYouTubePlayer("PAUSE");
+        }
+        audioEngine_.pause();
+    }
+
+    if (wasPlayingRace || wasPausedRace) {
+        input_.reset();
+    }
+    if (wasPlayingRace || wasPausedRace || pauseMenuAudioToo) {
+        allowAudioAutoPlay_.store(false, std::memory_order_release);
+    }
+}
+
+void Engine::saveProfileIfInitialized() noexcept {
+    if (saveManager_.isInitialized()) {
+        saveManager_.saveAtomic(profile_);
+    }
+}
+
+bool Engine::ensureAudioFocusForOboe() noexcept {
+    if (hasAudioFocus_) {
+        return true;
+    }
+    hasAudioFocus_ = bridge_.requestAudioFocus();
+    return hasAudioFocus_;
+}
+
+void Engine::syncForegroundAudioState() noexcept {
+    if (!isResumed_ || !hasFocus_ || !hasWindow_) {
+        allowAudioAutoPlay_.store(false, std::memory_order_release);
+        return;
+    }
+
+    const bool menuEligible =
+        !screenCtx_.youtubeModeActive &&
+        !isYoutubeRace_ &&
+        screenCtx_.activeScreen != ScreenId::Playing &&
+        screenCtx_.activeScreen != ScreenId::Paused &&
+        screenCtx_.activeScreen != ScreenId::Results &&
+        !(screenCtx_.activeScreen == ScreenId::Settings &&
+          screenCtx_.settingsReturnScreen == ScreenId::Paused) &&
+        !userPaused_.load(std::memory_order_acquire) &&
+        !pausedByAudioInterruption_;
+
+    if (menuEligible && !trackLoading_.load(std::memory_order_acquire)) {
+        if (ensureAudioFocusForOboe()) {
+            audioEngine_.resumeStream();
+            if (!audioEngine_.isPlaying()) {
+                if (audioEngine_.isTrackFinished()) {
+                    audioEngine_.seekSec(0.0);
+                }
+                audioEngine_.play();
+            }
+        }
+    } else if (!pausedByAudioInterruption_ && hasAudioFocus_ &&
+               !screenCtx_.youtubeModeActive && !isYoutubeRace_) {
+        audioEngine_.resumeStream();
+    }
+
+    allowAudioAutoPlay_.store(menuEligible && hasAudioFocus_, std::memory_order_release);
+}
+
 void Engine::onAppCmd(android_app* app, int32_t cmd) {
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
             if (app->window != nullptr) {
-                hasWindow_ = true;
+                uiManager_.shutdown();
+                particles_.shutdown();
+                renderer_.shutdown();
+
                 updateWindowMetrics(app);
                 if (renderer_.init(app->window, bridge_.assetManager())) {
+                    hasWindow_ = true;
                     if (!particles_.initGpu(bridge_.assetManager())) {
                         __android_log_print(ANDROID_LOG_WARN, kLogTag, "ParticleSystem GPU init failed");
                     }
+                    particles_.setGraphicsTier(profile_.settings.graphicsTier);
+                    renderer_.setGraphicsTier(profile_.settings.graphicsTier);
                     uiManager_.init(renderer_.width(), renderer_.height(),
                                     renderer_.densityScale());
                     syncCustomVehicleColorsToRenderer();
+                    syncForegroundAudioState();
                 } else {
+                    hasWindow_ = false;
                     __android_log_print(ANDROID_LOG_ERROR, kLogTag, "Renderer init failed");
                 }
                 clock_.resetTick();
+                accumulatorSec_ = 0.0;
             }
             break;
 
         case APP_CMD_TERM_WINDOW:
             hasWindow_ = false;
+            pauseActiveRaceForInterruption(true);
+            input_.reset();
             uiManager_.shutdown();
             particles_.shutdown();
             renderer_.shutdown();
             break;
 
         case APP_CMD_WINDOW_RESIZED:
-        case APP_CMD_CONFIG_CHANGED:
-            if (hasWindow_ && app->window != nullptr) {
+            if (hasWindow_ && app->window != nullptr && renderer_.isReady()) {
                 updateWindowMetrics(app);
                 renderer_.resize(ANativeWindow_getWidth(app->window),
                                  ANativeWindow_getHeight(app->window));
@@ -210,46 +340,74 @@ void Engine::onAppCmd(android_app* app, int32_t cmd) {
             }
             break;
 
+        case APP_CMD_CONFIG_CHANGED:
+            pauseActiveRaceForInterruption(false);
+            if (hasWindow_ && app->window != nullptr && renderer_.isReady()) {
+                updateWindowMetrics(app);
+                renderer_.resize(ANativeWindow_getWidth(app->window),
+                                 ANativeWindow_getHeight(app->window));
+                uiManager_.setViewport(renderer_.width(), renderer_.height(),
+                                       renderer_.densityScale());
+            }
+            clock_.resetTick();
+            accumulatorSec_ = 0.0;
+            break;
+
+        case APP_CMD_START:
+            clock_.resetTick();
+            break;
+
         case APP_CMD_RESUME:
             isResumed_ = true;
             clock_.resetTick();
             accumulatorSec_ = 0.0;
-            audioEngine_.resumeStream();
-            if (!screenCtx_.youtubeModeActive && !isYoutubeRace_ &&
-                screenCtx_.activeScreen != ScreenId::Paused &&
-                screenCtx_.activeScreen != ScreenId::Results &&
-                !(screenCtx_.activeScreen == ScreenId::Settings &&
-                  screenCtx_.settingsReturnScreen == ScreenId::Paused) &&
-                !userPaused_.load(std::memory_order_acquire) &&
-                !trackLoading_.load(std::memory_order_acquire)) {
-                audioEngine_.play();
-            }
+            syncForegroundAudioState();
             break;
 
         case APP_CMD_PAUSE:
             isResumed_ = false;
-            if (screenCtx_.activeScreen == ScreenId::Playing) {
-                userPaused_.store(true, std::memory_order_release);
-                screenCtx_.activeScreen = ScreenId::Paused;
-                if (isYoutubeRace_) {
-                    bridge_.controlYouTubePlayer("PAUSE");
-                }
-            }
-            audioEngine_.pause();
+            pauseActiveRaceForInterruption(true);
+            input_.reset();
             audioEngine_.suspendStream();
+            saveProfileIfInitialized();
+            break;
+
+        case APP_CMD_STOP:
+            isResumed_ = false;
+            pauseActiveRaceForInterruption(true);
+            input_.reset();
+            audioEngine_.suspendStream();
+            bridge_.abandonAudioFocus();
+            hasAudioFocus_ = false;
+            saveProfileIfInitialized();
             break;
 
         case APP_CMD_GAINED_FOCUS:
             hasFocus_ = true;
             clock_.resetTick();
+            accumulatorSec_ = 0.0;
+            syncForegroundAudioState();
             break;
 
         case APP_CMD_LOST_FOCUS:
             hasFocus_ = false;
+            pauseActiveRaceForInterruption(true);
+            input_.reset();
+            break;
+
+        case APP_CMD_SAVE_STATE:
+            pauseActiveRaceForInterruption(false);
+            saveProfileIfInitialized();
             break;
 
         case APP_CMD_DESTROY:
-            audioEngine_.pause();
+            isResumed_ = false;
+            hasFocus_ = false;
+            pauseActiveRaceForInterruption(true);
+            audioEngine_.suspendStream();
+            bridge_.abandonAudioFocus();
+            hasAudioFocus_ = false;
+            saveProfileIfInitialized();
             running_ = false;
             break;
 
@@ -283,6 +441,8 @@ void Engine::applySettingsFromProfile() noexcept {
     clock_.setAudioCalibrationOffsetSec(-static_cast<double>(s.latencyMs) * 0.001);
     audioEngine_.setMasterVolume(s.masterVol);
     audioEngine_.setSfxVolume(s.sfxVol);
+    particles_.setGraphicsTier(s.graphicsTier);
+    renderer_.setGraphicsTier(s.graphicsTier);
 }
 
 void Engine::syncLoadoutFromProfile() noexcept {
@@ -403,14 +563,18 @@ void Engine::requestLocalTrackAndMode(const std::string& filePath,
 
 void Engine::startYouTubeLiveRace(RaceModeId mode) noexcept {
     isYoutubeRace_ = true;
+    youtubePlaybackStarted_ = false;
     activeRaceMode_ = mode;
     activeTrackIsBuiltIn_ = false;
-    activeTrackHash_ = !youtubeVideoTitle_.empty() ? std::string("youtube_live") : std::string("youtube_live");
+    activeTrackHash_ = "youtube_live";
     activeRaceRecorded_ = false;
     userPaused_.store(false, std::memory_order_release);
+    pausedByAudioInterruption_ = false;
 
     audioEngine_.pause();
     audioEngine_.setLooping(false);
+    bridge_.abandonAudioFocus();
+    hasAudioFocus_ = false;
 
     liveBeatPredictor_.reset();
     liveBeatPredictor_.setRaceMode(mode);
@@ -436,9 +600,10 @@ void Engine::startYouTubeLiveRace(RaceModeId mode) noexcept {
     trailEmitAccumSec_ = 0.0f;
     postTrackTimerSec_ = 0.0;
 
+    const bool hasPipTarget = screenCtx_.youtubePipActive || (youtubeState_ != -2);
     screenCtx_.youtubeModeActive = true;
-    screenCtx_.youtubePipActive = true;
-    uiManager_.hudScreen().setYouTubePipActive(true);
+    screenCtx_.youtubePipActive = hasPipTarget;
+    uiManager_.hudScreen().setYouTubePipActive(hasPipTarget);
     bridge_.controlYouTubePlayer("SHOW_PIP");
     bridge_.controlYouTubePlayer("SEEK:0");
     bridge_.controlYouTubePlayer("PLAY");
@@ -446,11 +611,15 @@ void Engine::startYouTubeLiveRace(RaceModeId mode) noexcept {
 
 void Engine::pollBridgeEvents() {
     LocalAudioSelectionEvent localEv;
-    if (bridge_.pollLocalAudioSelected(localEv) && !localEv.filePath.empty()) {
+    while (bridge_.pollLocalAudioSelected(localEv)) {
+        if (localEv.filePath.empty()) {
+            continue;
+        }
         if (screenCtx_.youtubePipActive || isYoutubeRace_) {
             bridge_.controlYouTubePlayer("HIDE");
         }
         isYoutubeRace_ = false;
+        youtubePlaybackStarted_ = false;
         screenCtx_.youtubeModeActive = false;
         screenCtx_.youtubePipActive = false;
         screenCtx_.isBuiltInTrackSelected = false;
@@ -458,13 +627,15 @@ void Engine::pollBridgeEvents() {
         screenCtx_.localAudioStatusText = "Decoding & analyzing " + localEv.displayName + "...";
         uiManager_.musicHubScreen().setActiveTab(MusicHubScreen::Tab::DeviceMusic);
         userPaused_.store(false, std::memory_order_release);
+        pausedByAudioInterruption_ = false;
         audioEngine_.setLooping(true);
         requestLocalTrackAndMode(
             localEv.filePath, localEv.displayName, "", screenCtx_.selectedRaceMode, false);
     }
 
     YouTubeStateEvent ytEv;
-    if (bridge_.pollYouTubeStateChanged(ytEv)) {
+    while (bridge_.pollYouTubeStateChanged(ytEv)) {
+        const bool wasPipVisible = screenCtx_.youtubePipActive;
         youtubeState_ = ytEv.state;
         screenCtx_.youtubePlayerState = ytEv.state;
         const bool pipVisible = (ytEv.state != -2);
@@ -489,17 +660,33 @@ void Engine::pollBridgeEvents() {
         }
         if (ytEv.currentTimeSec >= 0.0f) {
             const double reportedSec = static_cast<double>(ytEv.currentTimeSec);
-            if (ytEv.state != 1 || std::abs(reportedSec - youtubeSyncTimeSec_) > 0.12) {
+            if (isYoutubeRace_ && reportedSec + 0.5 < youtubeSyncTimeSec_) {
+                youtubeSyncTimeSec_ = reportedSec;
+                raceSession_.syncAfterSeek(clock_.syncedAudioTime(youtubeSyncTimeSec_));
+            } else if (ytEv.state != 1 || std::abs(reportedSec - youtubeSyncTimeSec_) > 0.12) {
                 youtubeSyncTimeSec_ = reportedSec;
             }
+        }
+        if (ytEv.state == 1) {
+            youtubePlaybackStarted_ = true;
         }
         if (isYoutubeRace_ && ytEv.state == 0) {
             raceSession_.markLiveTrackEnded();
         }
+        if (isYoutubeRace_ && screenCtx_.activeScreen == ScreenId::Playing) {
+            const bool pausedMidRace = (ytEv.state == 2 && youtubePlaybackStarted_);
+            const bool hiddenMidRace = (ytEv.state == -2 && (youtubePlaybackStarted_ || wasPipVisible));
+            const bool erroredMidRace =
+                (ytEv.state == -1 && ytEv.title.rfind("YouTube Error", 0) == 0);
+            if (pausedMidRace || hiddenMidRace || erroredMidRace) {
+                pauseActiveRaceForInterruption(false);
+            }
+        }
     }
 
     AudioCaptureStatusEvent capEv;
-    if (bridge_.pollAudioCaptureStatus(capEv)) {
+    while (bridge_.pollAudioCaptureStatus(capEv)) {
+        const bool wasCaptureActive = screenCtx_.audioCaptureActive;
         screenCtx_.audioCaptureActive = capEv.active;
         screenCtx_.audioCaptureStatusReason = capEv.reason;
         screenCtx_.youtubeTapBpmFallback = !capEv.active;
@@ -509,6 +696,46 @@ void Engine::pollBridgeEvents() {
         liveBeatPredictor_.setCaptureMode(mode);
         if (!capEv.active) {
             liveBeatPredictor_.setManualBpm(screenCtx_.manualTapBpm);
+        }
+        if (isYoutubeRace_ && screenCtx_.activeScreen == ScreenId::Playing &&
+            wasCaptureActive && !capEv.active) {
+            pauseActiveRaceForInterruption(false);
+        }
+    }
+
+    AudioFocusEvent focusEv{};
+    while (bridge_.pollAudioFocusChanged(focusEv)) {
+        switch (focusEv) {
+            case AudioFocusEvent::Gain:
+                hasAudioFocus_ = true;
+                audioEngine_.setDuckGain(1.0f);
+                if (youtubeDucked_) {
+                    youtubeDucked_ = false;
+                    bridge_.controlYouTubePlayer("SET_VOLUME:100");
+                }
+                break;
+
+            case AudioFocusEvent::Loss:
+            case AudioFocusEvent::LossTransient:
+                hasAudioFocus_ = false;
+                audioEngine_.setDuckGain(1.0f);
+                youtubeDucked_ = false;
+                pausedByAudioInterruption_ = true;
+                pauseActiveRaceForInterruption(true);
+                break;
+
+            case AudioFocusEvent::BecomingNoisy:
+                pausedByAudioInterruption_ = true;
+                pauseActiveRaceForInterruption(true);
+                break;
+
+            case AudioFocusEvent::LossTransientCanDuck:
+                audioEngine_.setDuckGain(0.25f);
+                if (isYoutubeRace_ || screenCtx_.youtubePipActive) {
+                    youtubeDucked_ = true;
+                    bridge_.controlYouTubePlayer("SET_VOLUME:25");
+                }
+                break;
         }
     }
 }
@@ -622,11 +849,6 @@ void Engine::audioWorkerLoop() {
                         hasPendingBeatMap_.store(true, std::memory_order_release);
                     }
 
-                    if (!userPaused_.load(std::memory_order_acquire) &&
-                        allowAudioAutoPlay_.load(std::memory_order_acquire) &&
-                        !startRaceFlag) {
-                        audioEngine_.play();
-                    }
                     __android_log_print(ANDROID_LOG_INFO, kLogTag,
                                         "Loaded track '%s' (%s): %.1f BPM, %zu beats, %zu obstacles",
                                         desc.title,
@@ -702,11 +924,6 @@ void Engine::audioWorkerLoop() {
                     hasPendingBeatMap_.store(true, std::memory_order_release);
                 }
 
-                if (!userPaused_.load(std::memory_order_acquire) &&
-                    allowAudioAutoPlay_.load(std::memory_order_acquire) &&
-                    !startRaceFlag) {
-                    audioEngine_.play();
-                }
                 __android_log_print(ANDROID_LOG_INFO, kLogTag,
                                     "Loaded local track '%s' (%s): %.1f BPM, %zu beats, %zu obstacles",
                                     localName.c_str(),
@@ -737,6 +954,7 @@ void Engine::audioWorkerLoop() {
 
 void Engine::restartCurrentRace(bool resetAudioClock) noexcept {
     isYoutubeRace_ = false;
+    youtubePlaybackStarted_ = false;
     screenCtx_.youtubePipActive = false;
     uiManager_.hudScreen().setYouTubePipActive(false);
     audioEngine_.setLooping(false);
@@ -759,8 +977,15 @@ void Engine::restartCurrentRace(bool resetAudioClock) noexcept {
 
     if (resetAudioClock) {
         userPaused_.store(false, std::memory_order_release);
+        pausedByAudioInterruption_ = false;
         audioEngine_.seekSec(0.0);
-        audioEngine_.play();
+        if (ensureAudioFocusForOboe()) {
+            audioEngine_.resumeStream();
+            audioEngine_.play();
+        }
+    } else {
+        audioEngine_.pause();
+        audioEngine_.seekSec(0.0);
     }
 }
 
@@ -769,6 +994,7 @@ void Engine::enterMenuCruise() noexcept {
     activeRaceRecorded_ = false;
     if (isYoutubeRace_) {
         isYoutubeRace_ = false;
+        youtubePlaybackStarted_ = false;
         screenCtx_.youtubePipActive = false;
         uiManager_.hudScreen().setYouTubePipActive(false);
         bridge_.controlYouTubePlayer("HIDE");
@@ -780,11 +1006,15 @@ void Engine::enterMenuCruise() noexcept {
     vehicle_.reset(1);
     syncLoadoutFromProfile();
     audioEngine_.setLooping(true);
-    if (!screenCtx_.youtubeModeActive && !audioEngine_.isPlaying()) {
-        if (audioEngine_.isTrackFinished()) {
-            audioEngine_.seekSec(0.0);
+    if (!screenCtx_.youtubeModeActive && !audioEngine_.isPlaying() &&
+        !pausedByAudioInterruption_ && isResumed_ && hasFocus_ && hasWindow_) {
+        if (ensureAudioFocusForOboe()) {
+            audioEngine_.resumeStream();
+            if (audioEngine_.isTrackFinished()) {
+                audioEngine_.seekSec(0.0);
+            }
+            audioEngine_.play();
         }
-        audioEngine_.play();
     }
 }
 
@@ -943,6 +1173,10 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
     }
 
     if (screenCtx_.triggerMetronomeClickRequested) {
+        if (isResumed_ && hasFocus_ && !audioEngine_.isStreamActive()) {
+            ensureAudioFocusForOboe();
+            audioEngine_.resumeStream();
+        }
         audioEngine_.triggerSfx(SfxType::MetronomeClick);
     }
 
@@ -957,11 +1191,13 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
         const RecentLocalTrack& localTrack =
             profile_.recentLocalTracks[static_cast<std::size_t>(screenCtx_.selectedLocalTrackIdx)];
         isYoutubeRace_ = false;
+        youtubePlaybackStarted_ = false;
         screenCtx_.youtubeModeActive = false;
         screenCtx_.youtubePipActive = false;
         uiManager_.hudScreen().setYouTubePipActive(false);
         bridge_.controlYouTubePlayer("HIDE");
         userPaused_.store(false, std::memory_order_release);
+        pausedByAudioInterruption_ = false;
         audioEngine_.setLooping(true);
         screenCtx_.localAudioStatusText = "Loading " + localTrack.displayName + "...";
         requestLocalTrackAndMode(localTrack.filePath,
@@ -981,7 +1217,10 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
 
     if (screenCtx_.openYouTubeRequested) {
         audioEngine_.pause();
+        bridge_.abandonAudioFocus();
+        hasAudioFocus_ = false;
         isYoutubeRace_ = false;
+        youtubePlaybackStarted_ = false;
         screenCtx_.youtubeModeActive = true;
         screenCtx_.isBuiltInTrackSelected = false;
         screenCtx_.selectedTrackTitle =
@@ -1025,10 +1264,12 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
             bridge_.controlYouTubePlayer("HIDE");
         }
         isYoutubeRace_ = false;
+        youtubePlaybackStarted_ = false;
         screenCtx_.youtubeModeActive = false;
         screenCtx_.youtubePipActive = false;
         uiManager_.hudScreen().setYouTubePipActive(false);
         userPaused_.store(false, std::memory_order_release);
+        pausedByAudioInterruption_ = false;
         audioEngine_.setLooping(true);
         requestTrackAndMode(screenCtx_.previewBuiltInTrackIdx, screenCtx_.selectedRaceMode, false);
     }
@@ -1037,6 +1278,7 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
         syncLoadoutFromProfile();
         camera_.setGarageTurntable(false);
         userPaused_.store(false, std::memory_order_release);
+        pausedByAudioInterruption_ = false;
         activeRaceRecorded_ = false;
         const RaceModeId targetMode = screenCtx_.selectedRaceMode;
 
@@ -1062,11 +1304,13 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
                     }
                 }
                 if (!pathToLoad.empty()) {
+                    audioEngine_.pause();
                     audioEngine_.setLooping(false);
                     requestLocalTrackAndMode(
                         pathToLoad, nameToLoad, screenCtx_.selectedTrackHash, targetMode, true);
                     screenCtx_.activeScreen = ScreenId::Playing;
                 } else {
+                    audioEngine_.pause();
                     audioEngine_.setLooping(false);
                     requestTrackAndMode(screenCtx_.selectedBuiltInTrackIdx, targetMode, true);
                     screenCtx_.activeScreen = ScreenId::Playing;
@@ -1084,6 +1328,7 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
                 restartCurrentRace(true);
                 screenCtx_.activeScreen = ScreenId::Playing;
             } else {
+                audioEngine_.pause();
                 audioEngine_.setLooping(false);
                 requestTrackAndMode(targetIdx, targetMode, true);
                 screenCtx_.activeScreen = ScreenId::Playing;
@@ -1092,6 +1337,7 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
     } else if (screenCtx_.restartRaceRequested) {
         syncLoadoutFromProfile();
         camera_.setGarageTurntable(false);
+        pausedByAudioInterruption_ = false;
         if (isYoutubeRace_) {
             startYouTubeLiveRace(activeRaceMode_);
         } else {
@@ -1101,19 +1347,30 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
     } else if (screenCtx_.pauseRaceRequested) {
         userPaused_.store(true, std::memory_order_release);
         audioEngine_.pause();
-        if (isYoutubeRace_) {
+        if (isYoutubeRace_ || screenCtx_.youtubePipActive) {
             bridge_.controlYouTubePlayer("PAUSE");
         }
+        input_.reset();
         screenCtx_.activeScreen = ScreenId::Paused;
     } else if (screenCtx_.resumeRaceAfterCountdownRequested) {
         userPaused_.store(false, std::memory_order_release);
+        pausedByAudioInterruption_ = false;
         if (isYoutubeRace_) {
+            youtubePlaybackStarted_ = false;
+            bridge_.abandonAudioFocus();
+            hasAudioFocus_ = false;
             bridge_.controlYouTubePlayer("PLAY");
         } else {
-            audioEngine_.play();
+            if (ensureAudioFocusForOboe()) {
+                audioEngine_.resumeStream();
+                audioEngine_.play();
+            }
         }
+        clock_.resetTick();
+        accumulatorSec_ = 0.0;
         screenCtx_.activeScreen = ScreenId::Playing;
     } else if (screenCtx_.quitToMenuRequested) {
+        pausedByAudioInterruption_ = false;
         const ScreenId dest = screenCtx_.hasNavigationRequest
                                   ? screenCtx_.requestedNextScreen
                                   : ScreenId::MainMenu;
@@ -1138,6 +1395,9 @@ void Engine::handleScreenActions(const SynthTrackDescriptor& currDesc) noexcept 
 }
 
 void Engine::tickAndRender(android_app* app) {
+    if (!hasWindow_ || !renderer_.isReady()) {
+        return;
+    }
     const double frameStartSec = clock_.elapsedSec();
     const double dtSec = clock_.tick();
     accumulatorSec_ = std::min(accumulatorSec_ + dtSec,
@@ -1169,7 +1429,8 @@ void Engine::tickAndRender(android_app* app) {
         }
         if (loadFailed) {
             screenCtx_.localAudioStatusText = localError;
-            if (screenCtx_.activeScreen == ScreenId::Playing) {
+            if (screenCtx_.activeScreen == ScreenId::Playing ||
+                screenCtx_.activeScreen == ScreenId::Paused) {
                 screenCtx_.activeScreen = ScreenId::MusicHub;
                 enterMenuCruise();
             }
@@ -1201,14 +1462,29 @@ void Engine::tickAndRender(android_app* app) {
                 screenCtx_.trackDurationSec = rec.durationSec;
                 screenCtx_.localAudioStatusText = "Ready: " + rec.displayName;
             }
+            const bool isPausedOrInterrupted =
+                userPaused_.load(std::memory_order_acquire) ||
+                screenCtx_.activeScreen == ScreenId::Paused ||
+                (screenCtx_.activeScreen == ScreenId::Settings &&
+                 screenCtx_.settingsReturnScreen == ScreenId::Paused);
             if (startRaceNow || screenCtx_.activeScreen == ScreenId::Playing) {
-                restartCurrentRace(true);
+                restartCurrentRace(!isPausedOrInterrupted && isResumed_ && hasFocus_);
             } else {
                 activeTrackHash_ = activeBeatMap_.metadata.idHash.empty()
                                        ? std::string("neon_horizon")
                                        : activeBeatMap_.metadata.idHash;
                 trackGen_.setBpm(activeBeatMap_.metadata.bpm);
                 audioEngine_.setLooping(true);
+                if (!isPausedOrInterrupted &&
+                    !pausedByAudioInterruption_ &&
+                    !screenCtx_.youtubeModeActive &&
+                    !isYoutubeRace_ &&
+                    screenCtx_.activeScreen != ScreenId::Results &&
+                    isResumed_ && hasFocus_ && hasWindow_ &&
+                    ensureAudioFocusForOboe()) {
+                    audioEngine_.resumeStream();
+                    audioEngine_.play();
+                }
             }
         }
     }
@@ -1221,12 +1497,10 @@ void Engine::tickAndRender(android_app* app) {
     const InputActions actions = input_.poll(app, &uiManager_);
     if (actions.pausePressed) {
         if (screenCtx_.activeScreen == ScreenId::Playing) {
-            userPaused_.store(true, std::memory_order_release);
-            audioEngine_.pause();
-            if (isYoutubeRace_) {
-                bridge_.controlYouTubePlayer("PAUSE");
-            }
-            screenCtx_.activeScreen = ScreenId::Paused;
+            pauseActiveRaceForInterruption(false);
+        } else if (screenCtx_.activeScreen == ScreenId::Paused &&
+                   uiManager_.pauseScreen().isCountingDown()) {
+            uiManager_.pauseScreen().onEnter(screenCtx_);
         } else if (screenCtx_.activeScreen == ScreenId::Settings) {
             screenCtx_.activeScreen = screenCtx_.settingsReturnScreen;
         } else if (screenCtx_.activeScreen == ScreenId::MusicHub ||
@@ -1268,8 +1542,7 @@ void Engine::tickAndRender(android_app* app) {
         }
     }
 
-    if (!isYoutubeRace_ && isGameplayPlaying && audioEngine_.isTrackFinished() && !loadingNow &&
-        !raceSession_.state().isFailed && !raceSession_.state().isFinished) {
+    if (!isYoutubeRace_ && raceActive && audioEngine_.isTrackFinished()) {
         postTrackTimerSec_ += dtSec;
     }
 
@@ -1293,23 +1566,33 @@ void Engine::tickAndRender(android_app* app) {
             : rawAudioTime;
 
     if (isYoutubeRace_ && raceActive) {
-        std::size_t newBeats = 0;
-        std::size_t newObs = 0;
-        liveBeatPredictor_.update(raceAudioTime,
-                                  liveBeatScratch_.data(),
-                                  liveBeatScratch_.size(),
-                                  newBeats,
-                                  liveObsScratch_.data(),
-                                  liveObsScratch_.size(),
-                                  newObs);
-        raceSession_.appendLiveEvents(liveBeatScratch_.data(), newBeats, liveObsScratch_.data(), newObs);
-        liveSpectrum_ = liveBeatPredictor_.latestSpectrum();
-        liveBassPulse_ = liveBeatPredictor_.liveBassPulse01();
-        liveSmoothEnergy_ = std::clamp(liveBeatPredictor_.liveEnergy01(), 0.12f, 1.0f);
-        const float bpm = liveBeatPredictor_.lockedBpm();
-        activeTrackBpm_.store(bpm, std::memory_order_release);
-        trackGen_.setBpm(bpm);
-    } else if (screenCtx_.youtubeModeActive || screenCtx_.audioCaptureActive) {
+        if (youtubeState_ == 1 || !screenCtx_.youtubePipActive) {
+            std::size_t newBeats = 0;
+            std::size_t newObs = 0;
+            liveBeatPredictor_.update(raceAudioTime,
+                                      liveBeatScratch_.data(),
+                                      liveBeatScratch_.size(),
+                                      newBeats,
+                                      liveObsScratch_.data(),
+                                      liveObsScratch_.size(),
+                                      newObs);
+            raceSession_.appendLiveEvents(
+                liveBeatScratch_.data(), newBeats, liveObsScratch_.data(), newObs);
+            liveSpectrum_ = liveBeatPredictor_.latestSpectrum();
+            liveBassPulse_ = liveBeatPredictor_.liveBassPulse01();
+            liveSmoothEnergy_ = std::clamp(liveBeatPredictor_.liveEnergy01(), 0.12f, 1.0f);
+            const float bpm = liveBeatPredictor_.lockedBpm();
+            activeTrackBpm_.store(bpm, std::memory_order_release);
+            trackGen_.setBpm(bpm);
+        }
+    } else if (isYoutubeRace_ && !raceActive) {
+        const float decay = std::exp(-static_cast<float>(dtSec) * 8.0f);
+        liveBassPulse_ *= decay;
+        liveSmoothEnergy_ = 0.20f + (liveSmoothEnergy_ - 0.20f) * decay;
+        for (float& band : liveSpectrum_.bands) {
+            band *= decay;
+        }
+    } else if (!isYoutubeRace_ && (screenCtx_.youtubeModeActive || screenCtx_.audioCaptureActive)) {
         std::size_t dummyBeats = 0;
         liveBeatPredictor_.update(frameStartSec, nullptr, 0u, dummyBeats);
         liveSpectrum_ = liveBeatPredictor_.latestSpectrum();
@@ -1542,6 +1825,11 @@ void Engine::tickAndRender(android_app* app) {
     handleScreenActions(currDesc);
 
     const bool autoPlayAllowed =
+        isResumed_ &&
+        hasFocus_ &&
+        hasWindow_ &&
+        hasAudioFocus_ &&
+        !pausedByAudioInterruption_ &&
         !screenCtx_.youtubeModeActive &&
         !isYoutubeRace_ &&
         (screenCtx_.activeScreen != ScreenId::Paused) &&
@@ -1551,6 +1839,18 @@ void Engine::tickAndRender(android_app* app) {
     allowAudioAutoPlay_.store(autoPlayAllowed, std::memory_order_release);
 
     renderer_.endFrame();
+    const double renderEndSec = clock_.elapsedSec();
+
+    if (profile_.settings.graphicsTier != GraphicsTier::High) {
+        const double activeFrameSec = renderEndSec - frameStartSec;
+        if (activeFrameSec > 0.0 && activeFrameSec < 0.0145) {
+            const double sleepSec = (frameStartSec + (1.0 / 60.0) - 0.0012) - renderEndSec;
+            if (sleepSec > 0.0002) {
+                std::this_thread::sleep_for(std::chrono::duration<double>(sleepSec));
+            }
+        }
+    }
+
     const double frameEndSec = clock_.elapsedSec();
 
     // Update FPS & frame timing stats every 0.25s (zero heap allocation)
@@ -1560,7 +1860,7 @@ void Engine::tickAndRender(android_app* app) {
         timingStats_.fps = static_cast<float>(static_cast<double>(fpsFrameCount_) / fpsElapsed);
         timingStats_.frameTimeMs = static_cast<float>((fpsElapsed / fpsFrameCount_) * 1000.0);
         timingStats_.simTimeMs = static_cast<float>((simEndSec - simStartSec) * 1000.0);
-        timingStats_.renderTimeMs = static_cast<float>((frameEndSec - renderStartSec) * 1000.0);
+        timingStats_.renderTimeMs = static_cast<float>((renderEndSec - renderStartSec) * 1000.0);
         fpsFrameCount_ = 0;
         fpsWindowStartSec_ = frameEndSec;
     }

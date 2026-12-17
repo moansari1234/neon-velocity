@@ -83,14 +83,19 @@ class AudioCaptureService : Service() {
         // Android 14+ requires startForeground() with MEDIA_PROJECTION type BEFORE getMediaProjection().
         createNotificationChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            stopCaptureInternal("Audio capture permission denied — Tap-BPM Sync", stopService = true)
+            return
         }
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -112,7 +117,9 @@ class AudioCaptureService : Service() {
         }
 
         stopCaptureInternal("Restarting capture", stopService = false, notify = false)
-        stopNotified = false
+        synchronized(stateLock) {
+            stopNotified = false
+        }
 
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -199,6 +206,9 @@ class AudioCaptureService : Service() {
             val pcmBuffer = ShortArray(PCM_FRAME_SAMPLES)
             try {
                 record.startRecording()
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    return@Thread
+                }
                 captureListener?.onCaptureStarted()
                 while (capturing) {
                     val readCount = record.read(
@@ -222,6 +232,15 @@ class AudioCaptureService : Service() {
                     }
                 } catch (_: Exception) {
                 }
+                try {
+                    record.release()
+                } catch (_: Exception) {
+                }
+                synchronized(stateLock) {
+                    if (audioRecord === record) {
+                        audioRecord = null
+                    }
+                }
                 if (capturing) {
                     stopCaptureInternal("Audio capture ended", stopService = true)
                 }
@@ -243,6 +262,7 @@ class AudioCaptureService : Service() {
         val recordToRelease: AudioRecord?
         val projectionToStop: MediaProjection?
         val callbackToUnregister: MediaProjection.Callback?
+        val shouldNotify: Boolean
 
         synchronized(stateLock) {
             capturing = false
@@ -254,26 +274,33 @@ class AudioCaptureService : Service() {
             mediaProjection = null
             callbackToUnregister = projectionCallback
             projectionCallback = null
-        }
-
-        try {
-            if (recordToRelease?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                recordToRelease.stop()
+            shouldNotify = notify && !stopNotified
+            if (shouldNotify) {
+                stopNotified = true
             }
-        } catch (_: Exception) {
         }
 
-        if (threadToJoin != null && Thread.currentThread() !== threadToJoin) {
+        val calledFromCaptureThread = (threadToJoin != null && Thread.currentThread() === threadToJoin)
+        if (!calledFromCaptureThread) {
             try {
-                threadToJoin.join(400)
+                if (recordToRelease?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    recordToRelease.stop()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (threadToJoin != null && !calledFromCaptureThread) {
+            try {
+                threadToJoin.join(500)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
-        }
-
-        try {
-            recordToRelease?.release()
-        } catch (_: Exception) {
+        } else if (threadToJoin == null) {
+            try {
+                recordToRelease?.release()
+            } catch (_: Exception) {
+            }
         }
 
         if (projectionToStop != null) {
@@ -289,8 +316,7 @@ class AudioCaptureService : Service() {
             }
         }
 
-        if (notify && !stopNotified) {
-            stopNotified = true
+        if (shouldNotify) {
             captureListener?.onCaptureStopped(reason)
         }
 

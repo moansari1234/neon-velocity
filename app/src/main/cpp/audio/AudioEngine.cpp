@@ -111,7 +111,84 @@ struct AudioEngine::OboeBackend final : public oboe::AudioStreamDataCallback,
     explicit OboeBackend(AudioEngine& owner) noexcept : owner_(owner) {}
 
     bool openAndStart() noexcept {
-        closeStream();
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        return openAndStartLocked();
+    }
+
+    void suspend() noexcept {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        owner_.streamRunning_.store(false, std::memory_order_release);
+        if (stream) {
+            stream->requestPause();
+            stream->requestFlush();
+        }
+    }
+
+    bool resume() noexcept {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        if (!stream || owner_.streamNeedsRestart_.exchange(false, std::memory_order_acq_rel)) {
+            if (!openAndStartLocked()) {
+                if (!owner_.shuttingDown_.load(std::memory_order_acquire)) {
+                    owner_.streamNeedsRestart_.store(true, std::memory_order_release);
+                }
+                return false;
+            }
+            return true;
+        }
+        const oboe::StreamState state = stream->getState();
+        if (state == oboe::StreamState::Disconnected ||
+            state == oboe::StreamState::Closed ||
+            state == oboe::StreamState::Closing ||
+            state == oboe::StreamState::Stopping ||
+            state == oboe::StreamState::Uninitialized) {
+            if (!openAndStartLocked()) {
+                if (!owner_.shuttingDown_.load(std::memory_order_acquire)) {
+                    owner_.streamNeedsRestart_.store(true, std::memory_order_release);
+                }
+                return false;
+            }
+            return true;
+        }
+        const oboe::Result res = stream->requestStart();
+        if (res != oboe::Result::OK) {
+            if (!openAndStartLocked()) {
+                if (!owner_.shuttingDown_.load(std::memory_order_acquire)) {
+                    owner_.streamNeedsRestart_.store(true, std::memory_order_release);
+                }
+                return false;
+            }
+            return true;
+        }
+        owner_.streamRunning_.store(true, std::memory_order_release);
+        owner_.streamNeedsRestart_.store(false, std::memory_order_release);
+        return true;
+    }
+
+    void closeStream() noexcept {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        closeStreamLocked();
+    }
+
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream* /*oboeStream*/,
+                                          void* audioData,
+                                          int32_t numFrames) override {
+        auto* out = static_cast<float*>(audioData);
+        owner_.renderMixFrames(out, numFrames);
+        return oboe::DataCallbackResult::Continue;
+    }
+
+    void onErrorAfterClose(oboe::AudioStream* /*oboeStream*/, oboe::Result error) override {
+        __android_log_print(ANDROID_LOG_WARN, "NeonAudioEngine",
+                            "Oboe stream closed with error: %s", oboe::convertToText(error));
+        owner_.streamRunning_.store(false, std::memory_order_release);
+        if (!owner_.shuttingDown_.load(std::memory_order_acquire)) {
+            owner_.streamNeedsRestart_.store(true, std::memory_order_release);
+        }
+    }
+
+private:
+    bool openAndStartLocked() noexcept {
+        closeStreamLocked();
 
         oboe::AudioStreamBuilder builder;
         builder.setDirection(oboe::Direction::Output)
@@ -162,7 +239,7 @@ struct AudioEngine::OboeBackend final : public oboe::AudioStreamDataCallback,
         if (result != oboe::Result::OK) {
             __android_log_print(ANDROID_LOG_ERROR, "NeonAudioEngine",
                                 "Oboe requestStart failed: %s", oboe::convertToText(result));
-            closeStream();
+            closeStreamLocked();
             return false;
         }
 
@@ -177,32 +254,7 @@ struct AudioEngine::OboeBackend final : public oboe::AudioStreamDataCallback,
         return true;
     }
 
-    void suspend() noexcept {
-        if (stream) {
-            owner_.streamRunning_.store(false, std::memory_order_release);
-            stream->requestPause();
-            stream->requestFlush();
-        }
-    }
-
-    bool resume() noexcept {
-        if (!stream) {
-            return openAndStart();
-        }
-        const oboe::StreamState state = stream->getState();
-        if (state == oboe::StreamState::Disconnected || state == oboe::StreamState::Closed) {
-            return openAndStart();
-        }
-        const oboe::Result res = stream->requestStart();
-        if (res != oboe::Result::OK) {
-            return openAndStart();
-        }
-        owner_.streamRunning_.store(true, std::memory_order_release);
-        owner_.streamNeedsRestart_.store(false, std::memory_order_release);
-        return true;
-    }
-
-    void closeStream() noexcept {
+    void closeStreamLocked() noexcept {
         owner_.streamRunning_.store(false, std::memory_order_release);
         if (stream) {
             stream->requestStop();
@@ -211,24 +263,8 @@ struct AudioEngine::OboeBackend final : public oboe::AudioStreamDataCallback,
         }
     }
 
-    oboe::DataCallbackResult onAudioReady(oboe::AudioStream* /*oboeStream*/,
-                                          void* audioData,
-                                          int32_t numFrames) override {
-        auto* out = static_cast<float*>(audioData);
-        owner_.renderMixFrames(out, numFrames);
-        return oboe::DataCallbackResult::Continue;
-    }
-
-    void onErrorAfterClose(oboe::AudioStream* /*oboeStream*/, oboe::Result error) override {
-        __android_log_print(ANDROID_LOG_WARN, "NeonAudioEngine",
-                            "Oboe stream closed with error: %s", oboe::convertToText(error));
-        owner_.streamRunning_.store(false, std::memory_order_release);
-        if (!owner_.shuttingDown_.load(std::memory_order_acquire)) {
-            owner_.streamNeedsRestart_.store(true, std::memory_order_release);
-        }
-    }
-
     AudioEngine& owner_;
+    std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream;
 };
 #endif  // __ANDROID__
@@ -241,6 +277,9 @@ AudioEngine::~AudioEngine() {
 
 bool AudioEngine::init() {
     shuttingDown_.store(false, std::memory_order_release);
+    suspended_.store(false, std::memory_order_release);
+    streamNeedsRestart_.store(false, std::memory_order_release);
+    lastRestartAttemptNs_.store(0, std::memory_order_release);
     if (initialized_.load(std::memory_order_acquire)) {
         return true;
     }
@@ -262,6 +301,7 @@ bool AudioEngine::init() {
 void AudioEngine::shutdown() noexcept {
     shuttingDown_.store(true, std::memory_order_release);
     playing_.store(false, std::memory_order_release);
+    suspended_.store(false, std::memory_order_release);
 
 #ifdef __ANDROID__
     if (oboe_) {
@@ -273,20 +313,37 @@ void AudioEngine::shutdown() noexcept {
     initialized_.store(false, std::memory_order_release);
     streamRunning_.store(false, std::memory_order_release);
     streamNeedsRestart_.store(false, std::memory_order_release);
+    lastRestartAttemptNs_.store(0, std::memory_order_release);
 }
 
 void AudioEngine::maintainStream() noexcept {
 #ifdef __ANDROID__
-    if (initialized_.load(std::memory_order_acquire) &&
-        !shuttingDown_.load(std::memory_order_acquire) &&
-        streamNeedsRestart_.exchange(false, std::memory_order_acq_rel) &&
-        oboe_) {
-        oboe_->openAndStart();
+    if (!initialized_.load(std::memory_order_acquire) ||
+        shuttingDown_.load(std::memory_order_acquire) ||
+        suspended_.load(std::memory_order_acquire) ||
+        !oboe_) {
+        return;
+    }
+    if (!streamNeedsRestart_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const int64_t nowNs = steadyNowNs();
+    const int64_t prevNs = lastRestartAttemptNs_.load(std::memory_order_acquire);
+    if (prevNs != 0 && (nowNs - prevNs) < 300'000'000LL) {
+        return;
+    }
+    if (!streamNeedsRestart_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    lastRestartAttemptNs_.store(nowNs, std::memory_order_release);
+    if (!oboe_->openAndStart() && !shuttingDown_.load(std::memory_order_acquire)) {
+        streamNeedsRestart_.store(true, std::memory_order_release);
     }
 #endif
 }
 
 void AudioEngine::suspendStream() noexcept {
+    suspended_.store(true, std::memory_order_release);
 #ifdef __ANDROID__
     if (oboe_) {
         oboe_->suspend();
@@ -295,6 +352,7 @@ void AudioEngine::suspendStream() noexcept {
 }
 
 void AudioEngine::resumeStream() noexcept {
+    suspended_.store(false, std::memory_order_release);
 #ifdef __ANDROID__
     if (initialized_.load(std::memory_order_acquire) &&
         !shuttingDown_.load(std::memory_order_acquire) &&
@@ -311,13 +369,16 @@ bool AudioEngine::loadTrackPcm(const float* stereoInterleaved,
         return false;
     }
 
+    std::lock_guard<std::mutex> loadLock(loadMutex_);
     playing_.store(false, std::memory_order_release);
 
     const uint32_t current = activeSlot_.load(std::memory_order_acquire);
     const uint32_t next = 1u - current;
 
-    // Wait briefly if the real-time audio callback is currently reading the inactive slot.
-    while (callbackActiveSlot_.load(std::memory_order_acquire) == next) {
+    // Ensure any audio callback that loaded `next` before `activeSlot_` last swapped
+    // has either switched away or completed before mutating `slots_[next]`.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    while (callbackActiveSlot_.load(std::memory_order_seq_cst) == next) {
         std::this_thread::yield();
     }
 
@@ -337,7 +398,7 @@ bool AudioEngine::loadTrackPcm(const float* stereoInterleaved,
     playheadFrame_.store(0, std::memory_order_release);
     trackFinished_.store(false, std::memory_order_release);
     seekEpoch_.fetch_add(1, std::memory_order_acq_rel);
-    activeSlot_.store(next, std::memory_order_release);
+    activeSlot_.store(next, std::memory_order_seq_cst);
     liveTapRing_.clear();
     return true;
 }
@@ -401,6 +462,7 @@ double AudioEngine::getPlaybackTimeSec() const noexcept {
     }
 
     ClockSnapshot snap{};
+    bool gotSnap = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
         const uint64_t s1 = clockSeq_.load(std::memory_order_acquire);
         if ((s1 & 1u) != 0u) {
@@ -410,11 +472,12 @@ double AudioEngine::getPlaybackTimeSec() const noexcept {
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = clockSeq_.load(std::memory_order_relaxed);
         if (s1 == s2) {
+            gotSnap = true;
             break;
         }
     }
 
-    if (!snap.playing || snap.epoch != seekEpoch_.load(std::memory_order_acquire)) {
+    if (!gotSnap || !snap.playing || snap.epoch != seekEpoch_.load(std::memory_order_acquire)) {
         return fallbackSec;
     }
 
@@ -442,12 +505,20 @@ void AudioEngine::setSfxVolume(float volume) noexcept {
     sfxVolume_.store(std::clamp(volume, 0.0f, 1.0f), std::memory_order_release);
 }
 
+void AudioEngine::setDuckGain(float gain) noexcept {
+    duckGain_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_release);
+}
+
 float AudioEngine::masterVolume() const noexcept {
     return masterVolume_.load(std::memory_order_acquire);
 }
 
 float AudioEngine::sfxVolume() const noexcept {
     return sfxVolume_.load(std::memory_order_acquire);
+}
+
+float AudioEngine::duckGain() const noexcept {
+    return duckGain_.load(std::memory_order_acquire);
 }
 
 void AudioEngine::triggerSfx(SfxType sfx) noexcept {
@@ -669,8 +740,15 @@ void AudioEngine::renderMixFrames(float* outStereoInterleaved, int32_t numFrames
 
     spawnSfxVoicesAudioThread();
 
-    const uint32_t slot = activeSlot_.load(std::memory_order_acquire);
-    callbackActiveSlot_.store(slot, std::memory_order_release);
+    uint32_t slot = activeSlot_.load(std::memory_order_acquire);
+    for (;;) {
+        callbackActiveSlot_.store(slot, std::memory_order_seq_cst);
+        const uint32_t verifiedSlot = activeSlot_.load(std::memory_order_seq_cst);
+        if (verifiedSlot == slot) {
+            break;
+        }
+        slot = verifiedSlot;
+    }
 
     const float* trackPcm = slots_[slot].ptr.load(std::memory_order_acquire);
     const std::size_t totalFrames = slots_[slot].frameCount.load(std::memory_order_acquire);
@@ -679,8 +757,9 @@ void AudioEngine::renderMixFrames(float* outStereoInterleaved, int32_t numFrames
     std::size_t frameIdx = static_cast<std::size_t>(playheadFrame_.load(std::memory_order_acquire));
     const bool isNowPlaying = playing_.load(std::memory_order_acquire);
     const bool isLoop = looping_.load(std::memory_order_acquire);
-    const float masterVol = masterVolume_.load(std::memory_order_acquire);
-    const float sfxVol = sfxVolume_.load(std::memory_order_acquire);
+    const float duck = duckGain_.load(std::memory_order_acquire);
+    const float masterVol = masterVolume_.load(std::memory_order_acquire) * duck;
+    const float sfxVol = sfxVolume_.load(std::memory_order_acquire) * duck;
 
     std::array<float, 256> monoTapBuf{};
     std::size_t monoTapCount = 0u;

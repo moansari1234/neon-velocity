@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 namespace neon {
@@ -15,20 +16,76 @@ namespace neon {
 namespace {
 
 constexpr const char* kLogTag = "NeonAndroidBridge";
+constexpr std::size_t kMailboxQueueCapacity = 16;
+
+template <typename T, std::size_t Cap>
+struct FixedQueue {
+    std::array<T, Cap> items{};
+    std::size_t head = 0;
+    std::size_t count = 0;
+
+    void clear() noexcept {
+        for (auto& item : items) {
+            item = T{};
+        }
+        head = 0;
+        count = 0;
+    }
+
+    bool empty() const noexcept { return count == 0; }
+
+    T& back() noexcept { return items[(head + count - 1u) % Cap]; }
+
+    void pushOverwriteOldest(T&& value) noexcept {
+        if (count < Cap) {
+            items[(head + count) % Cap] = std::move(value);
+            ++count;
+        } else {
+            items[head] = std::move(value);
+            head = (head + 1u) % Cap;
+        }
+    }
+
+    bool pop(T& out) noexcept {
+        if (count == 0u) {
+            return false;
+        }
+        out = std::move(items[head]);
+        items[head] = T{};
+        head = (head + 1u) % Cap;
+        --count;
+        return true;
+    }
+};
 
 struct BridgeEventMailbox {
     std::atomic<bool> hasLocalAudio{false};
     std::atomic<bool> hasYouTubeState{false};
     std::atomic<bool> hasCaptureStatus{false};
+    std::atomic<bool> hasAudioFocus{false};
 
     std::mutex mutex;
     LocalAudioSelectionEvent localAudio;
-    YouTubeStateEvent youTubeState;
-    AudioCaptureStatusEvent captureStatus;
+    FixedQueue<YouTubeStateEvent, kMailboxQueueCapacity> youTubeQueue;
+    FixedQueue<AudioCaptureStatusEvent, kMailboxQueueCapacity> captureQueue;
+    FixedQueue<AudioFocusEvent, kMailboxQueueCapacity> audioFocusQueue;
+
+    void resetAll() noexcept {
+        std::lock_guard<std::mutex> lock(mutex);
+        localAudio = LocalAudioSelectionEvent{};
+        youTubeQueue.clear();
+        captureQueue.clear();
+        audioFocusQueue.clear();
+        hasLocalAudio.store(false, std::memory_order_release);
+        hasYouTubeState.store(false, std::memory_order_release);
+        hasCaptureStatus.store(false, std::memory_order_release);
+        hasAudioFocus.store(false, std::memory_order_release);
+    }
 };
 
 BridgeEventMailbox gMailbox;
 std::atomic<LiveBeatPredictor*> gLiveBeatPredictor{nullptr};
+std::atomic<int32_t> gLivePcmReaders{0};
 
 jmethodID lookupMethod(JNIEnv* env, jclass cls, const char* name, const char* sig) {
     jmethodID mid = env->GetMethodID(cls, name, sig);
@@ -94,6 +151,25 @@ struct ScopedJniEnv {
 
 }  // namespace
 
+ScopedJniThreadAttach::ScopedJniThreadAttach(JavaVM* vm) noexcept : vm_(vm) {
+    if (!vm_) {
+        return;
+    }
+    JNIEnv* env = nullptr;
+    const jint res = vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (res == JNI_EDETACHED) {
+        if (vm_->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+            attachedHere_ = true;
+        }
+    }
+}
+
+ScopedJniThreadAttach::~ScopedJniThreadAttach() {
+    if (attachedHere_ && vm_) {
+        vm_->DetachCurrentThread();
+    }
+}
+
 AndroidBridge::~AndroidBridge() {
     shutdown();
 }
@@ -103,6 +179,7 @@ void AndroidBridge::initialize(JavaVM* vm,
                                AAssetManager* assetManager,
                                const char* internalDataPath) {
     shutdown();
+    gMailbox.resetAll();
 
     vm_ = vm;
     assetManager_ = assetManager;
@@ -133,12 +210,14 @@ void AndroidBridge::initialize(JavaVM* vm,
         requestAudioCaptureMethodId_ =
             lookupMethod(jni.env, activityCls, "requestAudioCapturePermission", "()V");
         stopAudioCaptureMethodId_ = lookupMethod(jni.env, activityCls, "stopAudioCapture", "()V");
+        requestAudioFocusMethodId_ = lookupMethod(jni.env, activityCls, "requestAudioFocus", "()Z");
+        abandonAudioFocusMethodId_ = lookupMethod(jni.env, activityCls, "abandonAudioFocus", "()V");
         jni.env->DeleteLocalRef(activityCls);
     }
 }
 
 void AndroidBridge::shutdown() {
-    gLiveBeatPredictor.store(nullptr, std::memory_order_release);
+    setLiveBeatPredictor(nullptr);
 
     if (vm_ && activityGlobalRef_) {
         ScopedJniEnv jni(vm_);
@@ -153,11 +232,18 @@ void AndroidBridge::shutdown() {
     controlYouTubePlayerMethodId_ = nullptr;
     requestAudioCaptureMethodId_ = nullptr;
     stopAudioCaptureMethodId_ = nullptr;
+    requestAudioFocusMethodId_ = nullptr;
+    abandonAudioFocusMethodId_ = nullptr;
     vm_ = nullptr;
 }
 
 void AndroidBridge::setLiveBeatPredictor(LiveBeatPredictor* predictor) noexcept {
-    gLiveBeatPredictor.store(predictor, std::memory_order_release);
+    gLiveBeatPredictor.store(predictor, std::memory_order_seq_cst);
+    if (predictor == nullptr) {
+        while (gLivePcmReaders.load(std::memory_order_seq_cst) > 0) {
+            std::this_thread::yield();
+        }
+    }
 }
 
 void AndroidBridge::triggerHapticFeedback(int32_t intensity) const {
@@ -186,6 +272,22 @@ void AndroidBridge::callVoidMethod(jmethodID methodId) const {
     if (jni.env->ExceptionCheck()) {
         jni.env->ExceptionClear();
     }
+}
+
+bool AndroidBridge::callBoolMethod(jmethodID methodId) const {
+    if (!vm_ || !activityGlobalRef_ || !methodId) {
+        return false;
+    }
+    ScopedJniEnv jni(vm_);
+    if (!jni.env) {
+        return false;
+    }
+    const jboolean result = jni.env->CallBooleanMethod(activityGlobalRef_, methodId);
+    if (jni.env->ExceptionCheck()) {
+        jni.env->ExceptionClear();
+        return false;
+    }
+    return result == JNI_TRUE;
 }
 
 void AndroidBridge::callStringVoidMethod(jmethodID methodId, const char* arg) const {
@@ -230,6 +332,14 @@ void AndroidBridge::stopAudioCapture() const {
     callVoidMethod(stopAudioCaptureMethodId_);
 }
 
+bool AndroidBridge::requestAudioFocus() const {
+    return callBoolMethod(requestAudioFocusMethodId_);
+}
+
+void AndroidBridge::abandonAudioFocus() const {
+    callVoidMethod(abandonAudioFocusMethodId_);
+}
+
 bool AndroidBridge::pollLocalAudioSelected(LocalAudioSelectionEvent& outEvent) {
     if (!gMailbox.hasLocalAudio.load(std::memory_order_acquire)) {
         return false;
@@ -249,12 +359,11 @@ bool AndroidBridge::pollYouTubeStateChanged(YouTubeStateEvent& outEvent) {
         return false;
     }
     std::lock_guard<std::mutex> lock(gMailbox.mutex);
-    if (!gMailbox.hasYouTubeState.load(std::memory_order_relaxed)) {
+    if (!gMailbox.youTubeQueue.pop(outEvent)) {
+        gMailbox.hasYouTubeState.store(false, std::memory_order_release);
         return false;
     }
-    outEvent = std::move(gMailbox.youTubeState);
-    gMailbox.youTubeState = YouTubeStateEvent{};
-    gMailbox.hasYouTubeState.store(false, std::memory_order_release);
+    gMailbox.hasYouTubeState.store(!gMailbox.youTubeQueue.empty(), std::memory_order_release);
     return true;
 }
 
@@ -263,12 +372,24 @@ bool AndroidBridge::pollAudioCaptureStatus(AudioCaptureStatusEvent& outEvent) {
         return false;
     }
     std::lock_guard<std::mutex> lock(gMailbox.mutex);
-    if (!gMailbox.hasCaptureStatus.load(std::memory_order_relaxed)) {
+    if (!gMailbox.captureQueue.pop(outEvent)) {
+        gMailbox.hasCaptureStatus.store(false, std::memory_order_release);
         return false;
     }
-    outEvent = std::move(gMailbox.captureStatus);
-    gMailbox.captureStatus = AudioCaptureStatusEvent{};
-    gMailbox.hasCaptureStatus.store(false, std::memory_order_release);
+    gMailbox.hasCaptureStatus.store(!gMailbox.captureQueue.empty(), std::memory_order_release);
+    return true;
+}
+
+bool AndroidBridge::pollAudioFocusChanged(AudioFocusEvent& outEvent) {
+    if (!gMailbox.hasAudioFocus.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(gMailbox.mutex);
+    if (!gMailbox.audioFocusQueue.pop(outEvent)) {
+        gMailbox.hasAudioFocus.store(false, std::memory_order_release);
+        return false;
+    }
+    gMailbox.hasAudioFocus.store(!gMailbox.audioFocusQueue.empty(), std::memory_order_release);
     return true;
 }
 
@@ -298,9 +419,15 @@ Java_com_neonvelocity_game_MainActivity_nativePushLiveAudioPcm(
     jshortArray samples,
     jint sampleCount,
     jint sampleRate) {
+    if (!env || !samples || sampleCount <= 0 || sampleRate <= 0) {
+        return;
+    }
+
+    neon::gLivePcmReaders.fetch_add(1, std::memory_order_seq_cst);
     neon::LiveBeatPredictor* predictor =
-        neon::gLiveBeatPredictor.load(std::memory_order_acquire);
-    if (!predictor || !env || !samples || sampleCount <= 0 || sampleRate <= 0) {
+        neon::gLiveBeatPredictor.load(std::memory_order_seq_cst);
+    if (!predictor) {
+        neon::gLivePcmReaders.fetch_sub(1, std::memory_order_seq_cst);
         return;
     }
 
@@ -321,6 +448,7 @@ Java_com_neonvelocity_game_MainActivity_nativePushLiveAudioPcm(
                                static_cast<int32_t>(sampleRate));
         offset += n;
     }
+    neon::gLivePcmReaders.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 JNIEXPORT void JNICALL
@@ -338,7 +466,12 @@ Java_com_neonvelocity_game_MainActivity_nativeOnYouTubeStateChanged(
     ev.title = neon::jstringToStdString(env, title);
 
     std::lock_guard<std::mutex> lock(neon::gMailbox.mutex);
-    neon::gMailbox.youTubeState = std::move(ev);
+    if (ev.state == 1 && !neon::gMailbox.youTubeQueue.empty() &&
+        neon::gMailbox.youTubeQueue.back().state == 1) {
+        neon::gMailbox.youTubeQueue.back() = std::move(ev);
+    } else {
+        neon::gMailbox.youTubeQueue.pushOverwriteOldest(std::move(ev));
+    }
     neon::gMailbox.hasYouTubeState.store(true, std::memory_order_release);
 }
 
@@ -353,8 +486,23 @@ Java_com_neonvelocity_game_MainActivity_nativeOnAudioCaptureStatus(
     ev.reason = neon::jstringToStdString(env, reason);
 
     std::lock_guard<std::mutex> lock(neon::gMailbox.mutex);
-    neon::gMailbox.captureStatus = std::move(ev);
+    neon::gMailbox.captureQueue.pushOverwriteOldest(std::move(ev));
     neon::gMailbox.hasCaptureStatus.store(true, std::memory_order_release);
+}
+
+JNIEXPORT void JNICALL
+Java_com_neonvelocity_game_MainActivity_nativeOnAudioFocusChanged(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jint focusEvent) {
+    if (focusEvent < static_cast<jint>(neon::AudioFocusEvent::Gain) ||
+        focusEvent > static_cast<jint>(neon::AudioFocusEvent::BecomingNoisy)) {
+        return;
+    }
+    const auto ev = static_cast<neon::AudioFocusEvent>(focusEvent);
+    std::lock_guard<std::mutex> lock(neon::gMailbox.mutex);
+    neon::gMailbox.audioFocusQueue.pushOverwriteOldest(neon::AudioFocusEvent{ev});
+    neon::gMailbox.hasAudioFocus.store(true, std::memory_order_release);
 }
 
 }  // extern "C"

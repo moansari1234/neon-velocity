@@ -61,6 +61,10 @@ private:
 
     void startAudioWorker();
     void stopAudioWorker() noexcept;
+    void pauseActiveRaceForInterruption(bool pauseMenuAudioToo) noexcept;
+    void syncForegroundAudioState() noexcept;
+    bool ensureAudioFocusForOboe() noexcept;
+    void saveProfileIfInitialized() noexcept;
     void requestTrackAndMode(int32_t index, RaceModeId mode, bool startRaceOnReady = false) noexcept;
     void requestLocalTrackAndMode(const std::string& filePath,
                                   const std::string& displayName,
@@ -115,6 +119,8 @@ private:
     bool activeTrackIsBuiltIn_ = true;
     bool activeRaceRecorded_ = false;
     bool isYoutubeRace_ = false;
+    bool youtubePlaybackStarted_ = false;
+    bool youtubeDucked_ = false;
     int32_t youtubeState_ = -2;
     double youtubeSyncTimeSec_ = 0.0;
     double youtubeDurationSec_ = 0.0;
@@ -164,7 +170,7 @@ private:
     std::atomic<int32_t> activeTrackIdx_{0};
     std::atomic<int32_t> cachedBuiltInCount_{0};
     std::atomic<bool> preCacheDone_{false};
-    std::atomic<bool> allowAudioAutoPlay_{true};
+    std::atomic<bool> allowAudioAutoPlay_{false};
     std::atomic<bool> trackLoading_{true};
     std::atomic<bool> userPaused_{false};
     std::atomic<float> activeTrackBpm_{108.0f};
@@ -174,6 +180,8 @@ private:
     bool hasWindow_ = false;
     bool hasFocus_ = false;
     bool isResumed_ = false;
+    bool hasAudioFocus_ = false;
+    bool pausedByAudioInterruption_ = false;
     bool running_ = true;
 
     double accumulatorSec_ = 0.0;

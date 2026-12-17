@@ -7,6 +7,7 @@
 
 #include <android/log.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
@@ -17,6 +18,13 @@ namespace neon {
 
 namespace {
 constexpr const char* kLogTag = "NeonRenderer";
+
+using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
+SetFrameRateFn resolveSetFrameRateFn() noexcept {
+    static SetFrameRateFn fn = reinterpret_cast<SetFrameRateFn>(
+        dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    return fn;
+}
 
 struct MapShaderPaths {
     const char* vertPath;
@@ -287,6 +295,7 @@ Renderer::~Renderer() {
 
 bool Renderer::init(ANativeWindow* window, AAssetManager* assetManager) {
     shutdown();
+    contextLost_ = false;
     if (!window || !assetManager) {
         return false;
     }
@@ -299,16 +308,23 @@ bool Renderer::init(ANativeWindow* window, AAssetManager* assetManager) {
     EGLint h = 0;
     eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &w);
     eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &h);
+    if (w <= 0) {
+        w = ANativeWindow_getWidth(window);
+    }
+    if (h <= 0) {
+        h = ANativeWindow_getHeight(window);
+    }
     width_ = std::max(1, static_cast<int32_t>(w));
     height_ = std::max(1, static_cast<int32_t>(h));
 
     if (!createGpuResources(assetManager)) {
-        destroyEgl();
+        shutdown();
         return false;
     }
 
     glViewport(0, 0, width_, height_);
     ready_ = true;
+    applySurfaceFrameRate();
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
                         "Renderer initialized: %dx%d (GL: %s)",
                         width_, height_,
@@ -316,13 +332,56 @@ bool Renderer::init(ANativeWindow* window, AAssetManager* assetManager) {
     return true;
 }
 
-void Renderer::resize(int32_t width, int32_t height) {
-    if (!ready_) {
+void Renderer::setGraphicsTier(GraphicsTier tier) noexcept {
+    if (tier != activeTier_) {
+        activeTier_ = tier;
+        frameRateDirty_ = true;
+    }
+}
+
+void Renderer::applySurfaceFrameRate() noexcept {
+    if (!ready_ || eglDisplay_ == EGL_NO_DISPLAY || window_ == nullptr) {
         return;
+    }
+    eglSwapInterval(eglDisplay_, 1);
+    if (SetFrameRateFn fn = resolveSetFrameRateFn(); fn != nullptr) {
+        const float targetHz = (activeTier_ == GraphicsTier::High) ? 120.0f : 60.0f;
+        (void)fn(window_, targetHz, 0);
+    }
+    frameRateDirty_ = false;
+}
+
+void Renderer::resize(int32_t width, int32_t height) {
+    if (!ready_ || eglDisplay_ == EGL_NO_DISPLAY ||
+        eglSurface_ == EGL_NO_SURFACE || eglContext_ == EGL_NO_CONTEXT) {
+        return;
+    }
+    if (eglGetCurrentContext() != eglContext_) {
+        if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
+            ready_ = false;
+            contextLost_ = true;
+            return;
+        }
+    }
+    if (width <= 0 || height <= 0) {
+        EGLint ew = 0;
+        EGLint eh = 0;
+        eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &ew);
+        eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &eh);
+        if (width <= 0) {
+            width = ew;
+        }
+        if (height <= 0) {
+            height = eh;
+        }
     }
     width_ = std::max(1, width);
     height_ = std::max(1, height);
     postProcess_.resize(width_, height_);
+    if (!postProcess_.isReady()) {
+        ready_ = false;
+        return;
+    }
     glViewport(0, 0, width_, height_);
 }
 
@@ -333,9 +392,16 @@ void Renderer::shutdown() noexcept {
 }
 
 bool Renderer::initEgl(ANativeWindow* window) {
+    if (!window) {
+        return false;
+    }
+    window_ = window;
+    frameRateDirty_ = true;
+
     eglDisplay_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (eglDisplay_ == EGL_NO_DISPLAY) {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eglGetDisplay failed");
+        window_ = nullptr;
         return false;
     }
 
@@ -344,6 +410,7 @@ bool Renderer::initEgl(ANativeWindow* window) {
     if (!eglInitialize(eglDisplay_, &major, &minor)) {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eglInitialize failed");
         eglDisplay_ = EGL_NO_DISPLAY;
+        window_ = nullptr;
         return false;
     }
 
@@ -379,6 +446,11 @@ bool Renderer::initEgl(ANativeWindow* window) {
             destroyEgl();
             return false;
         }
+    }
+
+    EGLint nativeVisualId = 0;
+    if (eglGetConfigAttrib(eglDisplay_, eglConfig_, EGL_NATIVE_VISUAL_ID, &nativeVisualId)) {
+        ANativeWindow_setBuffersGeometry(window, 0, 0, nativeVisualId);
     }
 
     const EGLint contextAttribs[] = {
@@ -424,6 +496,8 @@ void Renderer::destroyEgl() noexcept {
         eglDisplay_ = EGL_NO_DISPLAY;
     }
     eglConfig_ = nullptr;
+    window_ = nullptr;
+    frameRateDirty_ = true;
 }
 
 bool Renderer::createGpuResources(AAssetManager* assetManager) {
@@ -478,7 +552,7 @@ bool Renderer::createGpuResources(AAssetManager* assetManager) {
         return false;
     }
 
-    if (!postProcess_.init(width_, height_, GraphicsTier::High, assetManager)) {
+    if (!postProcess_.init(width_, height_, activeTier_, assetManager)) {
         return false;
     }
 
@@ -487,39 +561,49 @@ bool Renderer::createGpuResources(AAssetManager* assetManager) {
 
 void Renderer::destroyGpuResources() noexcept {
     if (eglContext_ != EGL_NO_CONTEXT && eglDisplay_ != EGL_NO_DISPLAY) {
-        postProcess_.shutdown();
-        orbInstancedMesh_.destroy();
-        obstacleInstancedMesh_.destroy();
+        const bool isCurrent =
+            (eglGetCurrentContext() == eglContext_) ||
+            (eglSurface_ != EGL_NO_SURFACE &&
+             eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_) == EGL_TRUE);
+        if (isCurrent) {
+            postProcess_.shutdown();
+            orbInstancedMesh_.destroy();
+            obstacleInstancedMesh_.destroy();
 
-        for (auto& v : vehicleAssets_) {
-            v.destroy();
-        }
-        for (auto& m : mapAssets_) {
-            m.destroy();
-        }
+            for (auto& v : vehicleAssets_) {
+                v.destroy();
+            }
+            for (auto& m : mapAssets_) {
+                m.destroy();
+            }
 
-        skyQuadMesh_.destroy();
-        roadMesh_.destroy();
+            skyQuadMesh_.destroy();
+            roadMesh_.destroy();
 
-        skyShader_.destroy();
-        roadShader_.destroy();
-        vehicleShader_.destroy();
-        entityShader_.destroy();
+            skyShader_.destroy();
+            roadShader_.destroy();
+            vehicleShader_.destroy();
+            entityShader_.destroy();
 
-        if (spectrumUbo_ != 0) {
-            glDeleteBuffers(1, &spectrumUbo_);
-            spectrumUbo_ = 0;
-        }
-        if (sceneUbo_ != 0) {
-            glDeleteBuffers(1, &sceneUbo_);
-            sceneUbo_ = 0;
+            if (spectrumUbo_ != 0) {
+                glDeleteBuffers(1, &spectrumUbo_);
+                spectrumUbo_ = 0;
+            }
+            if (sceneUbo_ != 0) {
+                glDeleteBuffers(1, &sceneUbo_);
+                sceneUbo_ = 0;
+            }
         }
     }
 }
 
 void Renderer::beginFrame() noexcept {
-    if (!ready_) {
+    if (!ready_ || eglDisplay_ == EGL_NO_DISPLAY ||
+        eglSurface_ == EGL_NO_SURFACE || eglContext_ == EGL_NO_CONTEXT) {
         return;
+    }
+    if (frameRateDirty_) {
+        applySurfaceFrameRate();
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, width_, height_);
@@ -584,9 +668,13 @@ void Renderer::renderScene(const VehicleController& vehicle,
                            float alpha,
                            float elapsedTimeSec,
                            GraphicsTier tier) noexcept {
-    if (!ready_) {
+    if (!ready_ || eglDisplay_ == EGL_NO_DISPLAY ||
+        eglSurface_ == EGL_NO_SURFACE || eglContext_ == EGL_NO_CONTEXT) {
         return;
     }
+
+    setGraphicsTier(tier);
+    particles.setGraphicsTier(tier);
 
     const RaceScoreState& score = session.state();
     const std::size_t mapIdx =
@@ -852,20 +940,29 @@ void Renderer::renderScene(const VehicleController& vehicle,
     // -----------------------------------------------------------------------
     BloomConfig bloomCfg;
     bloomCfg.tier = tier;
-    bloomCfg.bloomIntensity = 0.85f;
+    bloomCfg.bloomIntensity = (tier == GraphicsTier::Low) ? 0.72f : 0.85f;
     bloomCfg.overdriveFactor = score.overdriveFactor;
     bloomCfg.hitFlashFactor = score.hitFlashFactor;
-    bloomCfg.chromaticAberrationMax = 0.004f;
+    bloomCfg.chromaticAberrationMax = (tier == GraphicsTier::High) ? 0.004f : 0.0f;
     bloomCfg.elapsedTimeSec = elapsedTimeSec;
     bloomCfg.aspectRatio = aspect;
     postProcess_.executeBloomAndComposite(bloomCfg);
 }
 
 void Renderer::endFrame() noexcept {
-    if (!ready_) {
+    if (!ready_ || eglDisplay_ == EGL_NO_DISPLAY || eglSurface_ == EGL_NO_SURFACE) {
         return;
     }
-    eglSwapBuffers(eglDisplay_, eglSurface_);
+    if (eglSwapBuffers(eglDisplay_, eglSurface_) == EGL_FALSE) {
+        const EGLint err = eglGetError();
+        if (err == EGL_CONTEXT_LOST || err == EGL_BAD_SURFACE) {
+            __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                "eglSwapBuffers failed (0x%x); marking renderer for reinit",
+                                static_cast<unsigned int>(err));
+            ready_ = false;
+            contextLost_ = true;
+        }
+    }
 }
 
 }  // namespace neon

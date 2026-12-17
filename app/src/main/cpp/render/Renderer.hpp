@@ -92,6 +92,9 @@ public:
         densityScale_ = (densityScale > 0.5f) ? densityScale : 1.0f;
     }
 
+    void setGraphicsTier(GraphicsTier tier) noexcept;
+    GraphicsTier graphicsTier() const noexcept { return activeTier_; }
+
     /// Feeds live FFT bass pulse [0, 1] from AudioEngine into shaders.
     void setAudioReactivePulse(float bassPulse, bool active) noexcept {
         audioBassPulse_ = bassPulse;
@@ -130,6 +133,7 @@ public:
     PaletteId activePaletteId() const noexcept { return activePaletteId_; }
 
     bool isReady() const noexcept { return ready_; }
+    bool needsContextReinit() const noexcept { return contextLost_; }
     bool isPostProcessHdr16F() const noexcept { return postProcess_.isHdr16F(); }
     int32_t width() const noexcept { return width_; }
     int32_t height() const noexcept { return height_; }
@@ -188,10 +192,12 @@ private:
 
     bool initEgl(ANativeWindow* window);
     void destroyEgl() noexcept;
+    void applySurfaceFrameRate() noexcept;
     bool createGpuResources(AAssetManager* assetManager);
     void destroyGpuResources() noexcept;
     void updateSpectrumUbo(float elapsedTimeSec, float bassPulse, const MapGpuAsset& mapAsset) noexcept;
 
+    ANativeWindow* window_ = nullptr;
     EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
     EGLConfig eglConfig_ = nullptr;
     EGLContext eglContext_ = EGL_NO_CONTEXT;
@@ -200,7 +206,10 @@ private:
     int32_t width_ = 1280;
     int32_t height_ = 720;
     float densityScale_ = 2.0f;
+    GraphicsTier activeTier_ = GraphicsTier::High;
+    bool frameRateDirty_ = true;
     bool ready_ = false;
+    bool contextLost_ = false;
 
     GLuint sceneUbo_ = 0;
     GLuint spectrumUbo_ = 0;

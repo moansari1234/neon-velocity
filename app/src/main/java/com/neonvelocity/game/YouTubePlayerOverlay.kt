@@ -61,6 +61,7 @@ class YouTubePlayerOverlay(
 
     private var isLargePip = false
     private var isBrowseMode = false
+    private var pausedByLifecycle = false
     private var currentVideoId: String? = null
     private var currentState: Int = STATE_HIDDEN
     private var currentTimeSec: Float = 0f
@@ -87,6 +88,8 @@ class YouTubePlayerOverlay(
             if (destroyed) return@post
             when {
                 normalized.equals("PLAY", ignoreCase = true) -> {
+                    pausedByLifecycle = false
+                    pipWebView?.onResume()
                     pipWebView?.evaluateJavascript("if(window.neonPlay) neonPlay();", null)
                 }
                 normalized.equals("PAUSE", ignoreCase = true) -> {
@@ -99,6 +102,12 @@ class YouTubePlayerOverlay(
                     val vid = currentVideoId
                     if (vid != null) {
                         showPipPlayer(vid)
+                    } else {
+                        setOverlayVisibility(false)
+                        if (currentState != STATE_HIDDEN) {
+                            currentState = STATE_HIDDEN
+                            callback.onYouTubeStateChanged(STATE_HIDDEN, currentTimeSec, currentDurationSec, currentTitle)
+                        }
                     }
                 }
                 normalized.equals("BROWSE", ignoreCase = true) -> {
@@ -113,28 +122,77 @@ class YouTubePlayerOverlay(
                     val safeSec = sec.coerceAtLeast(0f)
                     pipWebView?.evaluateJavascript("if(window.neonSeek) neonSeek($safeSec);", null)
                 }
+                normalized.startsWith("SET_VOLUME:", ignoreCase = true) -> {
+                    val vol = normalized.substringAfter(':').toIntOrNull()?.coerceIn(0, 100) ?: return@post
+                    pipWebView?.evaluateJavascript("if(window.neonSetVolume) neonSetVolume($vol);", null)
+                }
             }
         }
     }
 
     fun isVisible(): Boolean = overlayVisible
 
+    fun pauseForInterruption() {
+        runOnMain {
+            if (destroyed) return@runOnMain
+            pausePlayerInternal(pauseWebViews = false)
+        }
+    }
+
     fun onPause() {
-        mainHandler.post {
-            if (destroyed) return@post
-            if (currentState == STATE_PLAYING) {
-                pipWebView?.evaluateJavascript("if(window.neonPause) neonPause();", null)
-            }
-            pipWebView?.onPause()
-            browseWebView?.onPause()
+        runOnMain {
+            if (destroyed) return@runOnMain
+            pausedByLifecycle = true
+            pausePlayerInternal(pauseWebViews = true)
         }
     }
 
     fun onResume() {
-        mainHandler.post {
-            if (destroyed) return@post
-            pipWebView?.onResume()
-            browseWebView?.onResume()
+        runOnMain {
+            if (destroyed || activity.isFinishing || activity.isDestroyed) return@runOnMain
+            val pipVisible = !isBrowseMode &&
+                pipContainer?.visibility == View.VISIBLE &&
+                currentState != STATE_HIDDEN
+            val browseVisible = isBrowseMode &&
+                browseContainer?.visibility == View.VISIBLE
+
+            if (pipVisible) {
+                pipWebView?.onResume()
+                if (pausedByLifecycle) {
+                    pipWebView?.evaluateJavascript("if(window.neonPause) neonPause();", null)
+                }
+            } else {
+                pipWebView?.onPause()
+            }
+
+            if (browseVisible) {
+                browseWebView?.onResume()
+            } else {
+                browseWebView?.onPause()
+            }
+            pausedByLifecycle = false
+        }
+    }
+
+    private inline fun runOnMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
+    }
+
+    private fun pausePlayerInternal(pauseWebViews: Boolean) {
+        if (pipWebView != null && currentState != STATE_HIDDEN) {
+            pipWebView?.evaluateJavascript("if(window.neonPause) neonPause();", null)
+        }
+        if (currentState == STATE_PLAYING || currentState == STATE_BUFFERING) {
+            currentState = STATE_PAUSED
+            callback.onYouTubeStateChanged(STATE_PAUSED, currentTimeSec, currentDurationSec, currentTitle)
+        }
+        if (pauseWebViews) {
+            pipWebView?.onPause()
+            browseWebView?.onPause()
         }
     }
 
@@ -167,7 +225,9 @@ class YouTubePlayerOverlay(
     }
 
     private fun showPipPlayer(videoId: String) {
+        if (destroyed || activity.isFinishing || activity.isDestroyed) return
         isBrowseMode = false
+        pausedByLifecycle = false
         browseWebView?.onPause()
         browseContainer?.visibility = View.GONE
 
@@ -188,8 +248,10 @@ class YouTubePlayerOverlay(
     }
 
     private fun showBrowseModal(url: String) {
+        if (destroyed || activity.isFinishing || activity.isDestroyed) return
         isBrowseMode = true
         pipWebView?.evaluateJavascript("if(window.neonPause) neonPause();", null)
+        pipWebView?.onPause()
         pipContainer?.visibility = View.GONE
 
         ensureBrowseViews()
@@ -201,7 +263,10 @@ class YouTubePlayerOverlay(
 
     private fun hideAll() {
         isBrowseMode = false
+        pausedByLifecycle = false
         pipWebView?.evaluateJavascript("if(window.neonPause) neonPause();", null)
+        pipWebView?.onPause()
+        browseWebView?.onPause()
         pipContainer?.visibility = View.GONE
         browseContainer?.visibility = View.GONE
         currentState = STATE_HIDDEN
@@ -600,10 +665,14 @@ class YouTubePlayerOverlay(
                   if (player && typeof player.playVideo === 'function') player.playVideo();
                 };
                 window.neonPause = function() {
+                  stopPolling();
                   if (player && typeof player.pauseVideo === 'function') player.pauseVideo();
                 };
                 window.neonSeek = function(sec) {
                   if (player && typeof player.seekTo === 'function') player.seekTo(sec, true);
+                };
+                window.neonSetVolume = function(vol) {
+                  if (player && typeof player.setVolume === 'function') player.setVolume(vol);
                 };
               </script>
             </body>
@@ -627,6 +696,10 @@ class YouTubePlayerOverlay(
         fun onStateChange(state: Int) {
             mainHandler.post {
                 if (destroyed) return@post
+                if (currentState == STATE_HIDDEN && state != STATE_PLAYING) return@post
+                if (state == STATE_PLAYING) {
+                    pausedByLifecycle = false
+                }
                 currentState = state
                 callback.onYouTubeStateChanged(currentState, currentTimeSec, currentDurationSec, currentTitle)
             }
@@ -635,8 +708,8 @@ class YouTubePlayerOverlay(
         @JavascriptInterface
         fun onDuration(durationSec: Float) {
             mainHandler.post {
-                if (destroyed) return@post
-                if (durationSec > 0f) {
+                if (destroyed || currentState == STATE_HIDDEN) return@post
+                if (durationSec > 0f && durationSec.isFinite()) {
                     currentDurationSec = durationSec
                     callback.onYouTubeStateChanged(currentState, currentTimeSec, currentDurationSec, currentTitle)
                 }
@@ -646,7 +719,7 @@ class YouTubePlayerOverlay(
         @JavascriptInterface
         fun onCurrentTime(timeSec: Float) {
             mainHandler.post {
-                if (destroyed) return@post
+                if (destroyed || currentState != STATE_PLAYING || !timeSec.isFinite()) return@post
                 currentTimeSec = timeSec.coerceAtLeast(0f)
                 callback.onYouTubeStateChanged(currentState, currentTimeSec, currentDurationSec, currentTitle)
             }
@@ -655,7 +728,7 @@ class YouTubePlayerOverlay(
         @JavascriptInterface
         fun onTitle(title: String) {
             mainHandler.post {
-                if (destroyed) return@post
+                if (destroyed || currentState == STATE_HIDDEN) return@post
                 if (title.isNotBlank()) {
                     currentTitle = title
                     callback.onYouTubeStateChanged(currentState, currentTimeSec, currentDurationSec, currentTitle)

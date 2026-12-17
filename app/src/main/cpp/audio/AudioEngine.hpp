@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace neon {
@@ -69,8 +70,10 @@ public:
 
     void setMasterVolume(float volume) noexcept;
     void setSfxVolume(float volume) noexcept;
+    void setDuckGain(float gain) noexcept;
     float masterVolume() const noexcept;
     float sfxVolume() const noexcept;
+    float duckGain() const noexcept;
 
     /// Triggers a zero-allocation synthesized SFX voice (safe from any thread).
     void triggerSfx(SfxType sfx) noexcept;
@@ -131,9 +134,13 @@ private:
     std::atomic<bool> shuttingDown_{false};
     std::atomic<bool> streamRunning_{false};
     std::atomic<bool> streamNeedsRestart_{false};
+    std::atomic<bool> suspended_{false};
+    std::atomic<int64_t> lastRestartAttemptNs_{0};
     std::atomic<float> masterVolume_{0.85f};
     std::atomic<float> sfxVolume_{0.90f};
+    std::atomic<float> duckGain_{1.0f};
     std::atomic<double> outputLatencySec_{0.0};
+    std::mutex loadMutex_;
 
     std::array<std::atomic<uint32_t>, 6> pendingSfxCounts_{};
     std::array<SfxVoice, kMaxSfxVoices> voices_{};

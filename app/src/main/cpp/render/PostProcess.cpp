@@ -264,8 +264,9 @@ void PostProcessPipeline::executeBloomAndComposite(const BloomConfig& config) no
     }
     quadMesh_.draw();
 
-    // 2. Separable 9-tap Gaussian ping-pong blur (2 iterations on High, 1 on Medium/Low)
-    const int blurIterations = (config.tier == GraphicsTier::High) ? 2 : 1;
+    // 2. Separable 9-tap Gaussian ping-pong blur scaled per GraphicsTier (Low=1, Medium=2, High=3)
+    tier_ = config.tier;
+    const int blurIterations = blurIterationsForTier(config.tier);
     blurShader_.bind();
     if (locBlurTex_ >= 0) {
         glUniform1i(locBlurTex_, 0);

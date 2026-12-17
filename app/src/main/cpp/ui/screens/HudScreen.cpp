@@ -1,5 +1,6 @@
 #include "ui/screens/HudScreen.hpp"
 
+#include "core/InputManager.hpp"
 #include "ui/UIManager.hpp"
 
 #include <imgui.h>
@@ -311,6 +312,14 @@ void HudScreen::render(ScreenContext& ctx) {
             }
         }
         UIManager::endNeonPanel();
+
+        // Keep outer margin around top-right Pause button clean from Split-Tap / Swipe bleed
+        const float guardPad = UIManager::dp(ctx, 8.0f);
+        ctx.addInteractiveRect(std::max(0.0f, pauseX - winW - guardPad),
+                               0.0f,
+                               pipActive ? std::min(ctx.viewportWidth, pauseX + guardPad)
+                                         : ctx.viewportWidth,
+                               pad + pauseWinH + guardPad);
     }
 
     // -------------------------------------------------------------------------
@@ -401,10 +410,20 @@ void HudScreen::render(ScreenContext& ctx) {
     const ControlScheme scheme =
         (ctx.profile != nullptr) ? ctx.profile->settings.controlScheme : ControlScheme::Swipe;
     if (scheme == ControlScheme::DirectDrag && !modeCfg.isAutopilot) {
-        const float barW = std::min(UIManager::dp(ctx, 640.0f), ctx.viewportWidth * 0.62f);
+        float barX0 = 0.0f;
+        float barX1 = 0.0f;
+        float dragTopY = 0.0f;
+        InputManager::computeDirectDragBarBounds(
+            static_cast<int32_t>(ctx.viewportWidth),
+            static_cast<int32_t>(ctx.viewportHeight),
+            ctx.densityScale,
+            barX0,
+            barX1,
+            dragTopY);
+        const float barW = barX1 - barX0;
         const float barH = UIManager::dp(ctx, 50.0f);
         if (UIManager::beginNeonPanel("##HudDirectDragGuide",
-                                      ImVec2(ctx.viewportWidth * 0.5f, ctx.viewportHeight - pad),
+                                      ImVec2((barX0 + barX1) * 0.5f, ctx.viewportHeight - pad),
                                       ImVec2(barW, barH),
                                       ImVec2(0.5f, 1.0f),
                                       kPassiveHudFlags,

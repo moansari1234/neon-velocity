@@ -48,22 +48,62 @@ float ParticleSystem::nextRandSigned() noexcept {
     return nextRand01() * 2.0f - 1.0f;
 }
 
+void ParticleSystem::setGraphicsTier(GraphicsTier tier) noexcept {
+    tier_ = tier;
+    const uint32_t newCap = std::clamp(maxParticlesForTier(tier), 1u, kMaxParticles);
+    if (newCap == activeCap_) {
+        return;
+    }
+    activeCap_ = newCap;
+    if (nextCursor_ >= activeCap_) {
+        nextCursor_ %= activeCap_;
+    }
+    uint32_t alive = 0;
+    for (uint32_t i = 0; i < kMaxParticles; ++i) {
+        if (i >= activeCap_) {
+            pool_[i].active = false;
+            pool_[i].lifeRemaining = 0.0f;
+        } else if (pool_[i].active) {
+            ++alive;
+        }
+    }
+    activeCount_ = alive;
+}
+
+uint32_t ParticleSystem::scaleEmitCount(uint32_t requestedCount) const noexcept {
+    if (requestedCount == 0u) {
+        return 0u;
+    }
+    const uint32_t cap = std::clamp(activeCap_, 1u, kMaxParticles);
+    uint32_t scaled = requestedCount;
+    if (tier_ == GraphicsTier::Low) {
+        scaled = std::max(1u, (requestedCount + 1u) / 2u);
+    } else if (tier_ == GraphicsTier::Medium) {
+        scaled = std::max(1u, (requestedCount * 3u + 3u) / 4u);
+    }
+    return std::min(scaled, cap);
+}
+
 ParticleSystem::ParticleSlot& ParticleSystem::allocateSlot() noexcept {
-    for (uint32_t n = 0; n < kMaxParticles; ++n) {
-        const uint32_t idx = (nextCursor_ + n) % kMaxParticles;
+    const uint32_t cap = std::clamp(activeCap_, 1u, kMaxParticles);
+    if (nextCursor_ >= cap) {
+        nextCursor_ %= cap;
+    }
+    for (uint32_t n = 0; n < cap; ++n) {
+        const uint32_t idx = (nextCursor_ + n) % cap;
         if (!pool_[idx].active) {
-            nextCursor_ = (idx + 1u) % kMaxParticles;
+            nextCursor_ = (idx + 1u) % cap;
             return pool_[idx];
         }
     }
     // Pool full: overwrite oldest cursor slot cleanly without allocation.
     const uint32_t idx = nextCursor_;
-    nextCursor_ = (nextCursor_ + 1u) % kMaxParticles;
+    nextCursor_ = (nextCursor_ + 1u) % cap;
     return pool_[idx];
 }
 
 void ParticleSystem::emitBurst(const ParticleEmitParams& baseParams, uint32_t count) noexcept {
-    const uint32_t clamped = std::min(count, kMaxParticles);
+    const uint32_t clamped = scaleEmitCount(count);
     for (uint32_t i = 0; i < clamped; ++i) {
         ParticleSlot& p = allocateSlot();
         const float angle = nextRand01() * kTwoPi;
@@ -86,7 +126,7 @@ void ParticleSystem::emitBurst(const ParticleEmitParams& baseParams, uint32_t co
 void ParticleSystem::emitSparks(const glm::vec3& origin,
                                 uint32_t count,
                                 const glm::vec4& color) noexcept {
-    const uint32_t clamped = std::min(count, kMaxParticles);
+    const uint32_t clamped = scaleEmitCount(count);
     for (uint32_t i = 0; i < clamped; ++i) {
         ParticleSlot& p = allocateSlot();
         const float angle = nextRand01() * kTwoPi;
@@ -113,7 +153,8 @@ void ParticleSystem::emitSparks(const glm::vec3& origin,
 void ParticleSystem::emitOrbBurst(const glm::vec3& origin,
                                   const glm::vec4& color,
                                   bool isPerfect) noexcept {
-    const uint32_t count = isPerfect ? 20u : 12u;
+    const uint32_t baseCount = isPerfect ? 20u : 12u;
+    const uint32_t count = scaleEmitCount(baseCount);
     for (uint32_t i = 0; i < count; ++i) {
         ParticleSlot& p = allocateSlot();
         const float angle = (static_cast<float>(i) / static_cast<float>(count)) * kTwoPi +
@@ -162,8 +203,10 @@ void ParticleSystem::step(float dtSec, float worldScrollSpeed) noexcept {
         return;
     }
 
+    const uint32_t cap = std::clamp(activeCap_, 1u, kMaxParticles);
     uint32_t alive = 0;
-    for (auto& p : pool_) {
+    for (uint32_t i = 0; i < cap; ++i) {
+        ParticleSlot& p = pool_[i];
         if (!p.active) {
             continue;
         }
@@ -284,8 +327,10 @@ void ParticleSystem::render(const glm::mat4& /*viewProj*/,
         return;
     }
 
+    const uint32_t cap = std::clamp(activeCap_, 1u, kMaxParticles);
     uint32_t instanceCount = 0;
-    for (const auto& p : pool_) {
+    for (uint32_t i = 0; i < cap; ++i) {
+        const ParticleSlot& p = pool_[i];
         if (!p.active || p.maxLife <= 0.0f) {
             continue;
         }

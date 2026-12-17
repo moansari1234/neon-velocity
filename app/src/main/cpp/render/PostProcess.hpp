@@ -37,6 +37,15 @@ public:
     PostProcessPipeline(const PostProcessPipeline&) = delete;
     PostProcessPipeline& operator=(const PostProcessPipeline&) = delete;
 
+    static constexpr int blurIterationsForTier(GraphicsTier tier) noexcept {
+        switch (tier) {
+            case GraphicsTier::Low:    return 1;
+            case GraphicsTier::Medium: return 2;
+            case GraphicsTier::High:   return 3;
+        }
+        return 2;
+    }
+
     bool init(int32_t width, int32_t height, GraphicsTier tier, AAssetManager* assetManager);
     void resize(int32_t width, int32_t height);
     void shutdown() noexcept;

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "audio/SynthTrackGenerator.hpp"
 #include "ui/screens/IScreen.hpp"
 
 #include <array>
+#include <string>
 
 namespace neon {
 
@@ -24,12 +26,14 @@ public:
     void setActiveTab(Tab tab) noexcept { activeTab_ = tab; }
 
 private:
+    void ensureCachedTrackKeys() noexcept;
     void renderBuiltInTab(ScreenContext& ctx, float availW, float availH);
     void renderDeviceMusicTab(ScreenContext& ctx, float availW, float availH);
     void renderYouTubeTab(ScreenContext& ctx, float availW, float availH);
 
     Tab activeTab_ = Tab::BuiltIn;
     std::array<char, 512> ytUrlBuffer_{};
+    std::array<std::string, SynthTrackGenerator::kTrackCount> builtInIdKeys_{};
 };
 
 }  // namespace neon

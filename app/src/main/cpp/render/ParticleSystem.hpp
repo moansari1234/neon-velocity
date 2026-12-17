@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/GameState.hpp"
+
 #include <glm/glm.hpp>
 
 #include <array>
@@ -21,10 +23,19 @@ struct ParticleEmitParams {
 };
 
 /// 512-slot GPU-instanced additive particle system (sparks, orb bursts, wheel light trails).
-/// Zero heap allocations after init(). Simulation runs cleanly on both desktop tests and Android.
+/// Zero heap allocations after init(). Scales active particle cap cleanly across GraphicsTier.
 class ParticleSystem {
 public:
     static constexpr uint32_t kMaxParticles = 512;
+
+    static constexpr uint32_t maxParticlesForTier(GraphicsTier tier) noexcept {
+        switch (tier) {
+            case GraphicsTier::Low:    return 256u;  // 50% cap
+            case GraphicsTier::Medium: return 384u;  // 75% cap
+            case GraphicsTier::High:   return kMaxParticles;
+        }
+        return kMaxParticles;
+    }
 
     ParticleSystem() noexcept = default;
     ~ParticleSystem();
@@ -36,6 +47,10 @@ public:
     bool initGpu(AAssetManager* assetManager);
     void shutdown() noexcept;
     void clear() noexcept;
+
+    void setGraphicsTier(GraphicsTier tier) noexcept;
+    GraphicsTier graphicsTier() const noexcept { return tier_; }
+    uint32_t activeCap() const noexcept { return activeCap_; }
 
     void emitBurst(const ParticleEmitParams& baseParams, uint32_t count) noexcept;
     void emitSparks(const glm::vec3& origin, uint32_t count, const glm::vec4& color) noexcept;
@@ -71,12 +86,15 @@ private:
         glm::vec4 color{1.0f};
     };
 
+    uint32_t scaleEmitCount(uint32_t requestedCount) const noexcept;
     ParticleSlot& allocateSlot() noexcept;
     float nextRand01() noexcept;
     float nextRandSigned() noexcept;
 
     std::array<ParticleSlot, kMaxParticles> pool_{};
     std::array<ParticleInstanceGpu, kMaxParticles> gpuBuffer_{};
+    GraphicsTier tier_ = GraphicsTier::High;
+    uint32_t activeCap_ = kMaxParticles;
     uint32_t nextCursor_ = 0;
     uint32_t activeCount_ = 0;
     uint32_t rngState_ = 0x517CC1B7u;
